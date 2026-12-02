@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KEY, SETUP_CODE, makeProject, runCli, startApp, startGateway } from "./cli-fakes.mjs";
 import { prepareFixture } from "./fixtures-prepare.mjs";
 
+// Each run gets its own temp folder (where doctor notes its test turns) unless a test shares one on purpose.
+const freshTmp = () => mkdtempSync(join(tmpdir(), "zoroval-doctor-tmp-"));
 const doctor = (gw, dir, extra = [], env = {}) =>
-  runCli(["doctor", "--root", dir, "--ingest-url", gw.url, "--timeout", "5", ...extra], { cwd: dir, env: { ZOROVAL_INGEST_KEY: KEY, ...env } });
+  runCli(["doctor", "--root", dir, "--ingest-url", gw.url, "--timeout", "5", ...extra], { cwd: dir, env: { ZOROVAL_INGEST_KEY: KEY, TMPDIR: freshTmp(), ...env } });
 const json = (r) => JSON.parse(r.stdout);
 const levels = (r) => json(r).checks.map((c) => `${c.level}:${c.check}`);
 
@@ -17,7 +21,7 @@ test("doctor passes: checks in order, text lines, exit 0, key never shown", asyn
   const lines = r.stdout.trimEnd().split("\n");
   assert.equal(lines[0], "[ok  ] sdk: zoroval 0.2.1");
   assert.deepEqual(lines.slice(1).map((l) => l.split(":")[0]), [
-    "[ok  ] key", "[ok  ] gateway", "[ok  ] test trace", "[ok  ] test trace processed", "[ok  ] grouping", "[ok  ] first trace received", "[warn] traces this run", "Doctor",
+    "[ok  ] key", "[ok  ] gateway", "[ok  ] test trace", "[ok  ] test trace processed", "[ok  ] grouping", "[ok  ] first trace received", "[warn] recent app traces", "Doctor",
   ]);
   assert.equal(lines[1], "[ok  ] key: found in environment, key id abcdefghijkl");
   assert.equal(lines[2], `[ok  ] gateway: ${gw.url} accepts the key; project proj_1`);
@@ -25,7 +29,7 @@ test("doctor passes: checks in order, text lines, exit 0, key never shown", asyn
   assert.equal(lines[4], "[ok  ] test trace processed: batch done, 4 spans");
   assert.equal(lines[5], "[ok  ] grouping: 2 test turns with one conversation id became 1 trace");
   assert.equal(lines[6], "[ok  ] first trace received: app traces are arriving (first at 2026-11-23T10:00:00Z)");
-  assert.match(lines[7], /^\[warn\] traces this run: no app traces since this run started\./);
+  assert.match(lines[7], /^\[warn\] recent app traces: no app traces in the last 5 min\./);
   assert.equal(lines[8], "Doctor: all required checks passed.");
   assert.ok(!r.stdout.includes(KEY) && !r.stderr.includes(KEY));
   await gw.close();
@@ -229,7 +233,7 @@ test("--no-test-trace sends nothing and only reads status", async () => {
   const r = await doctor(gw, makeProject(), ["--no-test-trace", "--json"]);
   assert.equal(r.code, 0);
   assert.equal(gw.posts().length, 0);
-  assert.deepEqual(levels(r), ["pass:sdk", "pass:key", "pass:gateway", "pass:first trace received", "warn:traces this run"]);
+  assert.deepEqual(levels(r), ["pass:sdk", "pass:key", "pass:gateway", "pass:first trace received", "warn:recent app traces"]);
   await gw.close();
 });
 
@@ -237,7 +241,7 @@ test("no app traces yet: WARN, exit 0; with --wait it waits and then FAILs", asy
   const gw = await startGateway();
   let r = await doctor(gw, makeProject(), ["--no-test-trace", "--json"]);
   assert.equal(r.code, 0);
-  assert.deepEqual(json(r).checks.find((c) => c.check === "first trace received"), { level: "warn", check: "first trace received", detail: "no app traces yet. Run your app once, then `npx zoroval doctor --wait 60`." });
+  assert.deepEqual(json(r).checks.find((c) => c.check === "first trace received"), { level: "warn", check: "first trace received", detail: "no app traces yet. Run your app (for a chat app, send two messages in one chat), then run `npx zoroval doctor --wait 60 --min-turns 2`." });
   const started = Date.now();
   r = await doctor(gw, makeProject(), ["--no-test-trace", "--wait", "2", "--json"]);
   assert.equal(r.code, 1);
@@ -251,7 +255,7 @@ test("ungrouped turns, dropped spans and ingest errors are warnings", async () =
   const r = await doctor(gw, makeProject(), ["--no-test-trace", "--json"]);
   assert.equal(r.code, 0);
   const warns = json(r).checks.filter((c) => c.level === "warn");
-  assert.deepEqual(warns.map((w) => w.check), ["traces this run", "grouping (app)", "dropped spans", "ingest errors"]);
+  assert.deepEqual(warns.map((w) => w.check), ["recent app traces", "grouping (app)", "dropped spans", "ingest errors"]);
   warns.shift();
   assert.match(warns[0].detail, /^7 turns in the last 24 h arrived ungrouped\. Wrap chat handlers in zoroval\.conversation\(chatId, \.\.\.\) so one chat is one trace\.$/);
   assert.equal(warns[1].detail, "the SDK reported 3 dropped spans in the last 24 h (queue full or failed sends).");
@@ -337,42 +341,94 @@ test("a Worker that uses zoroval is checked even before its first model call", a
   assert.match(warn.detail, /^wrangler\.toml has neither/);
 });
 
-// ------------------------------------------------------------------ "traces this run"
+// ------------------------------------------------------------------ "recent app traces"
 
-const line = (r) => json(r).checks.find((c) => c.check === "traces this run");
+const line = (r) => json(r).checks.find((c) => c.check === "recent app traces");
+const NO_TRAFFIC = "Run your app (for a chat app, send two messages in one chat), then run `npx zoroval doctor --wait 60 --min-turns 2`.";
 
-test("traces this run: the doctor's own test turns are not counted as the app's", async () => {
+test("recent app traces: the doctor's own test turns are not counted as the app's", async () => {
   const gw = await startGateway({ firstTrace: "2026-11-18T10:00:00Z" }); // an old first trace on a shared key
   const r = await doctor(gw, makeProject(), ["--json"]);
   assert.equal(r.code, 0);
-  assert.equal(line(r).level, "warn");
-  assert.equal(line(r).detail, "no app traces since this run started. Run your app, then `npx zoroval doctor --wait 60`.");
+  assert.deepEqual(line(r), { level: "warn", check: "recent app traces", detail: `no app traces in the last 5 min. ${NO_TRAFFIC}` });
   // it comes right after "first trace received"
   const names = json(r).checks.map((c) => c.check);
-  assert.equal(names[names.indexOf("first trace received") + 1], "traces this run");
+  assert.equal(names[names.indexOf("first trace received") + 1], "recent app traces");
   await gw.close();
 });
 
-test("traces this run: turns and traces from the app are counted, ungrouped and errors are shown", async () => {
+test("recent app traces: an earlier doctor run's test turns are not counted as the app's either", async () => {
+  const gw = await startGateway({ firstTrace: "2026-11-18T10:00:00Z" });
+  const shared = { TMPDIR: freshTmp() };
+  await doctor(gw, makeProject(), ["--json"], shared); // get-started: doctor, then the app, then doctor --wait
+  let r = await doctor(gw, makeProject(), ["--json"], shared);
+  assert.deepEqual(line(r), { level: "warn", check: "recent app traces", detail: `no app traces in the last 5 min. ${NO_TRAFFIC}` });
+  r = await doctor(gw, makeProject(), ["--no-test-trace", "--min-turns", "2", "--json"], shared);
+  assert.equal(line(r).detail, `no app traces in the last 5 min. ${NO_TRAFFIC}`);
+  await gw.close();
+});
+
+test("recent app traces: test turns from a run whose batch poll timed out are not counted either", async () => {
+  const gw = await startGateway({ firstTrace: "2026-11-18T10:00:00Z", batchStatus: "received" });
+  const shared = { TMPDIR: freshTmp() };
+  let r = await doctor(gw, makeProject(), ["--timeout", "1", "--json"], shared);
+  assert.equal(json(r).checks.find((c) => c.check === "test trace processed").level, "fail");
+  r = await doctor(gw, makeProject(), ["--no-test-trace", "--json"], shared);
+  assert.equal(line(r).detail, `no app traces in the last 5 min. ${NO_TRAFFIC}`);
+  await gw.close();
+});
+
+test("recent app traces: turns and traces from the app are counted, ungrouped and errors are shown", async () => {
   const gw = await startGateway({ firstTrace: "2026-11-18T10:00:00Z", app: { turns: 3, traces: 2, ungrouped: 1, errors: [{ reason_code: "span_too_large", count: 2 }] } });
   const r = await doctor(gw, makeProject(), ["--json"]);
   assert.equal(r.code, 0);
-  assert.deepEqual(line(r), { level: "warn", check: "traces this run", detail: "3 turns in 2 traces arrived from the app since this run started (1 ungrouped; errors span_too_large: 2)" });
+  assert.deepEqual(line(r), { level: "warn", check: "recent app traces", detail: "3 turns in 2 traces arrived from the app in the last 5 min (1 ungrouped; errors span_too_large: 2)" });
   await gw.close();
 });
 
-test("traces this run: a clean run passes, in text and JSON", async () => {
+test("recent app traces: a clean run passes, in text and JSON", async () => {
   const gw = await startGateway({ firstTrace: "2026-11-18T10:00:00Z", app: { turns: 1, traces: 1 } });
-  const r = await doctor(gw, makeProject(), ["--json"]);
-  assert.deepEqual(line(r), { level: "pass", check: "traces this run", detail: "1 turn in 1 trace arrived from the app since this run started" });
+  const shared = { TMPDIR: freshTmp() }; // the second run knows the first run's test turns
+  const r = await doctor(gw, makeProject(), ["--json"], shared);
+  assert.deepEqual(line(r), { level: "pass", check: "recent app traces", detail: "1 turn in 1 trace arrived from the app in the last 5 min" });
+  const text = await doctor(gw, makeProject(), [], shared);
+  assert.match(text.stdout, /\[ok {2}\] recent app traces: 1 turn in 1 trace arrived from the app in the last 5 min\n/);
   await gw.close();
-  const again = await startGateway({ firstTrace: "2026-11-18T10:00:00Z", app: { turns: 1, traces: 1 } }); // a fresh one: the first run's test turns are not "this run"
-  const text = await doctor(again, makeProject());
-  assert.match(text.stdout, /\[ok {2}\] traces this run: 1 turn in 1 trace arrived/);
-  await again.close();
 });
 
-test("--wait: traffic that arrives during the window is picked up; none gives a warning that names the window", async () => {
+test("recent app traces: a chat sent before doctor starts counts at once, without waiting", async () => {
+  // get-started Step 6: two messages in one chat, then `doctor --wait 60 --min-turns 2`
+  const gw = await startGateway({ firstTrace: "2026-11-18T10:00:00Z", app: [{ turns: 1, trace: "chat", afterMs: -30_000 }, { turns: 1, trace: "chat", afterMs: -20_000 }] });
+  const started = Date.now();
+  const r = await doctor(gw, makeProject(), ["--wait", "60", "--min-turns", "2", "--json"]);
+  assert.equal(r.code, 0);
+  assert.deepEqual(line(r), { level: "pass", check: "recent app traces", detail: "2 turns in 1 trace arrived from the app in the last 5 min" });
+  assert.ok(Date.now() - started < 10_000, "did not wait for --wait");
+  await gw.close();
+});
+
+test("recent app traces: with --min-turns 2 it waits for the second turn instead of stopping after the first", async () => {
+  const gw = await startGateway({ firstTrace: "2026-11-18T10:00:00Z", app: [{ turns: 1, trace: "chat", afterMs: 1000 }, { turns: 1, trace: "chat", afterMs: 3000 }] });
+  const r = await doctor(gw, makeProject(), ["--no-test-trace", "--wait", "10", "--min-turns", "2", "--json"]);
+  assert.ok(Date.now() - gw.started >= 3000, "turn 2 arrived before doctor finished");
+  assert.deepEqual(line(r), { level: "pass", check: "recent app traces", detail: "2 turns in 1 trace arrived from the app in the last 5 min" });
+  await gw.close();
+});
+
+test("recent app traces: fewer turns than --min-turns after --wait is a clear warning", async () => {
+  const gw = await startGateway({ firstTrace: "2026-11-18T10:00:00Z", app: { turns: 1, trace: "chat", afterMs: 500 } });
+  const started = Date.now();
+  const r = await doctor(gw, makeProject(), ["--no-test-trace", "--wait", "2", "--min-turns", "2", "--json"]);
+  assert.equal(r.code, 0);
+  assert.ok(Date.now() - started >= 1900);
+  assert.deepEqual(line(r), {
+    level: "warn", check: "recent app traces",
+    detail: "only 1 of 2 expected turns arrived from the app, in 1 trace, in the last 5 min (waited 2 s). Send the rest of the chat, then run `npx zoroval doctor --wait 60 --min-turns 2`.",
+  });
+  await gw.close();
+});
+
+test("--wait: traffic that arrives during the window is picked up; none gives the same advice as without --wait", async () => {
   const late = await startGateway({ firstTrace: "2026-11-18T10:00:00Z", app: { turns: 2, traces: 1, afterMs: 2500 } });
   let r = await doctor(late, makeProject(), ["--no-test-trace", "--wait", "10", "--json"]);
   assert.equal(line(r).level, "pass");
@@ -382,9 +438,38 @@ test("--wait: traffic that arrives during the window is picked up; none gives a 
   const started = Date.now();
   r = await doctor(none, makeProject(), ["--no-test-trace", "--wait", "2", "--json"]);
   assert.equal(r.code, 0);
-  assert.deepEqual(line(r), { level: "warn", check: "traces this run", detail: "no new app traces in the last 2 s. Send a chat message to the app while doctor waits." });
+  assert.deepEqual(line(r), { level: "warn", check: "recent app traces", detail: `no app traces in the last 5 min (waited 2 s). ${NO_TRAFFIC}` });
   assert.ok(Date.now() - started >= 1900);
   await none.close();
+});
+
+test("--since sets the window: older app turns are left out", async () => {
+  const gw = await startGateway({ firstTrace: "2026-11-18T10:00:00Z", app: { turns: 2, trace: "chat", afterMs: -120_000 } });
+  let r = await doctor(gw, makeProject(), ["--no-test-trace", "--since", "60s", "--json"]);
+  assert.deepEqual(line(r), { level: "warn", check: "recent app traces", detail: `no app traces in the last 1 min. ${NO_TRAFFIC}` });
+  const since = new URL(gw.gets().at(-1).url, "http://x").searchParams.get("since");
+  assert.ok(Math.abs(Date.now() - 60_000 - new Date(since).getTime()) < 5000, since);
+  r = await doctor(gw, makeProject(), ["--no-test-trace", "--since", "10m", "--json"]);
+  assert.equal(line(r).detail, "2 turns in 1 trace arrived from the app in the last 10 min");
+  for (const [value, label] of [["300", "5 min"], ["90", "90 s"], ["1h", "1 h"]]) {
+    r = await doctor(gw, makeProject(), ["--no-test-trace", "--since", value, "--json"]);
+    assert.match(line(r).detail, new RegExp(`in the last ${label}($|\\.)`));
+  }
+  await gw.close();
+});
+
+test("--since and --min-turns: bad values are usage errors (exit 2)", async () => {
+  const gw = await startGateway();
+  for (const args of [["--since", "0"], ["--since", "5x"], ["--since", "-5"], ["--since", "1.5m"], ["--since", ""], ["--min-turns", "0"], ["--min-turns", "1.5"], ["--min-turns", "two"], ["--min-turns", "-1"]]) {
+    const r = await doctor(gw, makeProject(), ["--no-test-trace", ...args]);
+    assert.equal(r.code, 2, args.join(" "));
+    assert.match(r.stderr, new RegExp(`^usage: zoroval doctor \\[-h\\] \\.\\.\\.\\nzoroval: error: argument ${args[0]}: invalid `), args.join(" "));
+  }
+  assert.equal(gw.requests.length, 0);
+  const help = await runCli(["doctor", "--help"]);
+  assert.match(help.stdout, /--since DURATION/);
+  assert.match(help.stdout, /--min-turns N/);
+  await gw.close();
 });
 
 test("a forwarding Worker next to a TypeScript service gets no Worker warning", async () => {

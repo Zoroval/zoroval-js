@@ -1,4 +1,7 @@
-/** The `zoroval` command: detect, login, logout, doctor. Same commands, flags, exit codes and output as the Python CLI. */
+/**
+ * The `zoroval` command: detect, login, logout, doctor. Same commands, flags, exit codes and output as the Python CLI,
+ * except `doctor --since` and `--min-turns`, which the Python CLI does not have yet.
+ */
 
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -55,7 +58,9 @@ export const COMMANDS: CommandSpec[] = [
       { flags: ["--env-file", "--file"], dest: "envFile", help: "env file with the key (default: the project's usual env files)" },
       { flags: ["--ingest-url"], dest: "ingestUrl", help: "default: ZOROVAL_INGEST_URL or https://ingest.zoroval.com" },
       { flags: ["--timeout"], dest: "timeout", default: "30", help: "seconds to wait for the test batch (default 30)" },
-      { flags: ["--wait"], dest: "wait", default: "0", help: "seconds to wait for the first app trace (default 0)" },
+      { flags: ["--wait"], dest: "wait", default: "0", help: "seconds to wait for app traces (default 0)" },
+      { flags: ["--since"], dest: "since", default: "5m", metavar: "DURATION", help: "count app traces from this long before doctor starts: 300, 60s, 5m or 1h (default 5m)" },
+      { flags: ["--min-turns"], dest: "minTurns", default: "1", metavar: "N", help: "app turns to expect; --wait stops once they arrive (default 1)" },
       { flags: ["--no-test-trace"], dest: "noTestTrace", switch: true, help: "only read status" },
       { flags: ["--json"], dest: "json", switch: true, help: "print the checks as JSON" },
     ],
@@ -70,6 +75,26 @@ function seconds(values: Values, dest: string, flag: string, command: string): n
     throw new UsageError(`argument ${flag}: invalid float value: '${values[dest]}'`, `usage: zoroval ${command} [-h] ...`);
   }
   return value;
+}
+
+/** `--since`: whole seconds, or a whole number of s, m or h. Zero and other values are usage errors. */
+function duration(values: Values): number {
+  const raw = String(values.since).trim();
+  const match = /^(\d+)([smh]?)$/.exec(raw);
+  const value = match ? Number(match[1]) * ({ "": 1, s: 1, m: 60, h: 3600 } as Record<string, number>)[match[2]!]! : 0;
+  if (!value) {
+    throw new UsageError(`argument --since: invalid duration: '${values.since}' (use seconds or a number with s, m or h, like 300 or 5m)`, "usage: zoroval doctor [-h] ...");
+  }
+  return value;
+}
+
+/** `--min-turns`: a whole number of at least 1. */
+function minTurns(values: Values): number {
+  const raw = String(values.minTurns).trim();
+  if (!/^\d+$/.test(raw) || Number(raw) < 1) {
+    throw new UsageError(`argument --min-turns: invalid value: '${values.minTurns}' (use a whole number of at least 1)`, "usage: zoroval doctor [-h] ...");
+  }
+  return Number(raw);
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -119,6 +144,8 @@ export async function main(argv: string[]): Promise<number> {
     // doctor
     const timeoutS = seconds(v, "timeout", "--timeout", "doctor");
     const waitS = seconds(v, "wait", "--wait", "doctor");
+    const sinceS = duration(v);
+    const turns = minTurns(v);
     await doctor.startedReport();
     const report = await doctor.run({
       root,
@@ -126,6 +153,8 @@ export async function main(argv: string[]): Promise<number> {
       ingestUrl: typeof v.ingestUrl === "string" ? v.ingestUrl : undefined,
       timeoutS,
       waitS,
+      sinceS,
+      minTurns: turns,
       skipTestTrace: Boolean(v.noTestTrace),
     });
     if (v.json) console.log(pyJson({ ok: report.ok, checks: report.checks }));

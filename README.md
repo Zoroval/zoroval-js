@@ -149,8 +149,10 @@ because Node reads `--env-file` itself and stops when that file does not exist y
 For production, add the key to your host yourself: `wrangler secret put ZOROVAL_INGEST_KEY` for a Worker, or the
 project's environment variables on Vercel. Make a separate key for production.
 
-`doctor` also checks that a Cloudflare Worker has the `nodejs_als` or `nodejs_compat` flag, and
-`npx zoroval doctor --wait 60` waits for your first real trace. `npx zoroval detect` lists what your project
+`doctor` also checks that a Cloudflare Worker has the `nodejs_als` or `nodejs_compat` flag, and counts the
+turns your app sent in the last 5 minutes (`--since 10m` to look further back). To check a chat app, send two
+messages in one chat, then run `npx zoroval doctor --wait 60 --min-turns 2`: it waits up to 60 seconds until
+both turns have arrived. `npx zoroval detect` lists what your project
 uses (add `--json` for a machine-readable report) and `npx zoroval logout` removes what `login` wrote. None of
 them prints your key or any value from your env files.
 

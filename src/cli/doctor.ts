@@ -6,16 +6,19 @@
  * 3. Sends a test trace: two test turns with one conversation id (`zoroval.test = true`), each with
  *    a child step, encoded and sent by the SDK's own OTLP JSON and gzip transport.
  * 4. Waits for its batch to reach `done` and checks the two turns became one trace.
- * 5. Reports "first trace received" for real app traffic, and warns about ungrouped turns and
- *    dropped spans in the last 24 hours. With --wait N it waits up to N seconds for the first app trace.
+ * 5. Reports "first trace received" for real app traffic, and "recent app traces": the app's turns in the
+ *    last --since window (default 5 minutes before doctor starts). With --wait N it waits up to N seconds
+ *    until --min-turns turns (default 1) have arrived. Warns about ungrouped turns and dropped spans in
+ *    the last 24 hours.
  *
- * Same checks, order, levels and text as the Python CLI, plus one TypeScript check: a Cloudflare Worker
- * with neither `nodejs_als` nor `nodejs_compat` cannot carry the conversation across `await`, so turns
- * are not grouped.
+ * Same checks, order and levels as the Python CLI, plus one TypeScript check: a Cloudflare Worker with
+ * neither `nodejs_als` nor `nodejs_compat` cannot carry the conversation across `await`, so turns are
+ * not grouped. The Python CLI does not have --since and --min-turns yet.
  */
 
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { resolve as resolveConfig, tracesUrl, keyIdOf } from "../config.js";
 import { nowMs } from "../runtime.js";
@@ -124,7 +127,55 @@ export interface DoctorOptions {
   ingestUrl?: string;
   timeoutS: number;
   waitS: number;
+  /** How far before the start to look for the app's turns ("recent app traces"). */
+  sinceS: number;
+  /** "recent app traces" passes, and --wait stops waiting, once this many app turns arrived. */
+  minTurns: number;
   skipTestTrace?: boolean;
+}
+
+/** `300` -> `5 min`, `3600` -> `1 h`, `90` -> `90 s`. */
+export function duration(seconds: number): string {
+  if (seconds >= 3600 && seconds % 3600 === 0) return `${seconds / 3600} h`;
+  if (seconds >= 60 && seconds % 60 === 0) return `${seconds / 60} min`;
+  return `${seconds} s`;
+}
+
+/**
+ * The gateway counts every turn in its `since` totals, the doctor's test turns too, so a doctor run a few
+ * minutes ago would look like app traffic. Each run notes its test batch here (per key and gateway, in the
+ * temp folder) and later runs take those turns out. Best effort: a run on another machine is not seen.
+ */
+interface OwnBatch {
+  at: number;
+  turns: number;
+  traces: number;
+}
+
+const OWN_KEEP_MS = 24 * 3600 * 1000;
+
+function ownFile(keyId: string, ingestUrl: string): string {
+  const id = createHash("sha256").update(`${keyId} ${ingestUrl}`).digest("hex").slice(0, 16);
+  return join(tmpdir(), `zoroval-doctor-${id}.json`);
+}
+
+function readOwn(file: string): OwnBatch[] {
+  try {
+    const list: unknown = JSON.parse(readFileSync(file, "utf8"));
+    return Array.isArray(list) ? list.map(obj).map((b) => ({ at: num(b.at), turns: num(b.turns), traces: num(b.traces) })) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Add the batch, or update the one noted at the same time. */
+function noteOwn(file: string, batch: OwnBatch): void {
+  const keep = readOwn(file).filter((b) => b.at >= Date.now() - OWN_KEEP_MS && b.at !== batch.at);
+  try {
+    writeFileSync(file, JSON.stringify([...keep, batch]));
+  } catch {
+    // a read-only temp folder only means older test turns may count as the app's
+  }
 }
 
 const num = (value: unknown): number => {
@@ -157,6 +208,7 @@ function runtimeLoads(root: string, file: string): boolean {
 export async function run(o: DoctorOptions): Promise<Report> {
   const report = new Report();
   const runStart = new Date(Date.now() - 1000); // what arrives after this belongs to this run
+  const windowStart = new Date(Date.now() - o.sinceS * 1000); // "recent app traces" counts from here
   report.add(PASS, "sdk", `zoroval ${VERSION}`);
   for (const name of PACKAGES) {
     const version = installedVersion(o.root, name);
@@ -207,9 +259,7 @@ export async function run(o: DoctorOptions): Promise<Report> {
   }
   report.add(PASS, "gateway", `${cfg.ingestUrl} accepts the key; project ${pyStr(body.project_key)}`);
 
-  // The doctor's own test turns and traces are in the gateway's counts for "since this run": take them out.
-  let ownTurns = 0;
-  let ownTraces = 0;
+  const own = ownFile(keyId, cfg.ingestUrl);
   if (!o.skipTestTrace) {
     const start = runStart;
     const { spans } = testSpans();
@@ -221,6 +271,8 @@ export async function run(o: DoctorOptions): Promise<Report> {
       return report;
     }
     report.add(PASS, "test trace", `sent 2 test turns, batch ${batchId}`);
+    const noted = { at: Date.now(), turns: 2, traces: 1 }; // noted now: the turns land even if the batch poll times out
+    noteOwn(own, noted);
     const deadline = nowMs() + o.timeoutS * 1000;
     let batch: Json = {};
     let since: Json = {};
@@ -237,8 +289,7 @@ export async function run(o: DoctorOptions): Promise<Report> {
     }
     report.add(PASS, "test trace processed", `batch ${batch.status}, ${num(batch.spans_received)} spans`);
     const traceIds = Array.isArray(batch.trace_ids) ? batch.trace_ids : [];
-    ownTurns = 2;
-    ownTraces = traceIds.length;
+    if (traceIds.length !== noted.traces) noteOwn(own, { ...noted, traces: traceIds.length });
     if (traceIds.length === 1 && num(since.turns) >= 2) {
       report.add(PASS, "grouping", "2 test turns with one conversation id became 1 trace");
     } else {
@@ -260,9 +311,13 @@ export async function run(o: DoctorOptions): Promise<Report> {
   }
   if (first) report.add(PASS, "first trace received", `app traces are arriving (first at ${pyStr(first)})`);
   else {
-    report.add(o.waitS <= 0 ? WARN : FAIL, "first trace received", `no app traces yet. Run your app once, then \`${CMD} doctor --wait 60\`.`);
+    report.add(o.waitS <= 0 ? WARN : FAIL, "first trace received", `no app traces yet. ${RUN_APP}`);
   }
-  await thisRun(report, o, cfg.ingestUrl, key, runStart, waitUntil, ownTurns, ownTraces);
+  // The doctor's own test turns and traces (this run's and earlier ones') are in the gateway's counts: take them out.
+  const mine = readOwn(own).filter((b) => b.at >= windowStart.getTime());
+  const ownTurns = mine.reduce((n, b) => n + b.turns, 0);
+  const ownTraces = mine.reduce((n, b) => n + b.traces, 0);
+  await recentTraffic(report, o, cfg.ingestUrl, key, windowStart, waitUntil, ownTurns, ownTraces);
   const ungrouped = num(recent.ungrouped_turns);
   if (ungrouped) {
     report.add(
@@ -282,19 +337,25 @@ export async function run(o: DoctorOptions): Promise<Report> {
   return report;
 }
 
+const RUN_APP = `Run your app (for a chat app, send two messages in one chat), then run \`${CMD} doctor --wait 60 --min-turns 2\`.`;
+
+const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
+
 /**
  * "First trace received" is the project's first trace ever (a shared key may have had one long ago). This
- * line says what arrived since this run started, or inside the `--wait` window: turns and traces from the
- * app, how many were ungrouped, and ingest errors. Same endpoint (`since=`), no server change.
+ * line says what the app sent recently: turns and traces since `windowStart` (--since before doctor
+ * started, so a chat sent just before `doctor` counts), how many were ungrouped, and ingest errors. With
+ * --wait it polls until --min-turns turns arrived, so the second message of a chat is not missed.
+ * Same endpoint (`since=`), no server change.
  */
-async function thisRun(report: Report, o: DoctorOptions, ingestUrl: string, key: string, runStart: Date, waitUntil: number, ownTurns: number, ownTraces: number): Promise<void> {
+async function recentTraffic(report: Report, o: DoctorOptions, ingestUrl: string, key: string, windowStart: Date, waitUntil: number, ownTurns: number, ownTraces: number): Promise<void> {
   let turns = 0;
   let traces = 0;
   let ungrouped = 0;
   let errors: Json[] = [];
   let answered = false;
   for (;;) {
-    const [status, body] = await getJson(ingestUrl, `/v1/ingest/status?since=${encodeURIComponent(rfc3339(runStart))}`, key);
+    const [status, body] = await getJson(ingestUrl, `/v1/ingest/status?since=${encodeURIComponent(rfc3339(windowStart))}`, key);
     if (status === 200) {
       answered = true;
       const since = obj(body.since);
@@ -303,22 +364,29 @@ async function thisRun(report: Report, o: DoctorOptions, ingestUrl: string, key:
       ungrouped = num(since.ungrouped_turns);
       errors = (Array.isArray(since.errors) ? since.errors : []).map(obj);
     }
-    if (turns > 0 || nowMs() >= waitUntil) break;
+    if (turns >= o.minTurns || nowMs() >= waitUntil) break;
     await sleep(1000);
   }
   if (!answered) return;
+  const window = `in the last ${duration(o.sinceS)}`;
   const faults = errors.map((e) => `${pyStr(e.reason_code)}: ${pyStr(e.count)}`);
-  if (turns > 0) {
-    const extra = [ungrouped ? `${ungrouped} ungrouped` : "", ...(faults.length ? [`errors ${faults.join(", ")}`] : [])].filter(Boolean);
+  const notes = [ungrouped ? `${ungrouped} ungrouped` : "", faults.length ? `errors ${faults.join(", ")}` : "", o.waitS > 0 ? `waited ${Math.round(o.waitS)} s` : ""];
+  const note = (parts: string[]): string => (parts.filter(Boolean).length ? ` (${parts.filter(Boolean).join("; ")})` : "");
+  if (turns >= o.minTurns) {
     report.add(
       ungrouped || faults.length ? WARN : PASS,
-      "traces this run",
-      `${turns} turn${turns === 1 ? "" : "s"} in ${traces} trace${traces === 1 ? "" : "s"} arrived from the app since this run started` + (extra.length ? ` (${extra.join("; ")})` : ""),
+      "recent app traces",
+      `${plural(turns, "turn")} in ${plural(traces, "trace")} arrived from the app ${window}` + note(notes.slice(0, 2)),
     );
-  } else if (o.waitS > 0) {
-    report.add(WARN, "traces this run", `no new app traces in the last ${Math.round(o.waitS)} s${faults.length ? ` (errors ${faults.join(", ")})` : ""}. Send a chat message to the app while doctor waits.`);
+  } else if (turns > 0) {
+    report.add(
+      WARN,
+      "recent app traces",
+      `only ${turns} of ${o.minTurns} expected turns arrived from the app, in ${plural(traces, "trace")}, ${window}${note(notes)}. ` +
+        `Send the rest of the chat, then run \`${CMD} doctor --wait 60 --min-turns ${o.minTurns}\`.`,
+    );
   } else {
-    report.add(WARN, "traces this run", `no app traces since this run started${faults.length ? ` (errors ${faults.join(", ")})` : ""}. Run your app, then \`${CMD} doctor --wait 60\`.`);
+    report.add(WARN, "recent app traces", `no app traces ${window}${note(notes.slice(1))}. ${RUN_APP}`);
   }
 }
 

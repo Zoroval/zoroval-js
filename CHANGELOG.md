@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `zoroval doctor` counts the app's turns from 5 minutes before it starts, so a chat sent just before `doctor` passes at once instead of waiting out `--wait`. `--since` sets the window (`300`, `60s`, `10m`, `1h`). The check is now called "recent app traces".
+- New `zoroval doctor --min-turns N`: with `--wait`, doctor waits until N app turns have arrived, so the second message of a chat is not missed. Fewer than N is a warning that says how many arrived.
+- Turns from an earlier `zoroval doctor` test trace on the same machine no longer count as app traffic.
+
 ## 0.2.1
 
 - OpenAI Responses: built-in tool calls (web search, file search, code interpreter, MCP and others) are recorded as tool calls with their query or arguments, in the output and in the input history. Before, only their type was kept.

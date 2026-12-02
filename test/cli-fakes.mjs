@@ -83,6 +83,9 @@ export const REFUSALS = {
  * parses the OTLP JSON, and answers batch polls from what it received.
  * `options`: key, batchStatus (done|failed|received), groupTurns (true: the two turns become one trace),
  * since (extra `since` fields), firstTrace, statusCode (override for the status endpoint), tracesStatus.
+ * `app`: traffic from the app itself, one event or a list. An event has turns, and either `trace` (an id,
+ * so turns in several events can share one trace) or `traces` (a count); ungrouped and errors are optional.
+ * It arrives `afterMs` after the gateway starts (negative: before), and only counts for a `since` before that.
  */
 export async function startGateway(options = {}) {
   const o = { key: KEY, batchStatus: "done", groupTurns: true, since: {}, firstTrace: null, project: "proj_1", ...options };
@@ -90,6 +93,9 @@ export async function startGateway(options = {}) {
   const batches = new Map();
   const received = []; // what POST /v1/traces took: counted by "since" like the real gateway does (test turns too)
   const created = Date.now();
+  const appEvents = [o.app ?? []].flat().map((e, i) => ({
+    ...e, at: created + (e.afterMs ?? 0), traceIds: e.trace ? [e.trace] : Array.from({ length: e.traces ?? 0 }, (_, j) => `app-${i}-${j}`),
+  }));
   const { url, close } = await listen(async (req, res) => {
     const path = req.url.split("?")[0];
     const query = new URL(req.url, "http://x").searchParams;
@@ -124,12 +130,13 @@ export async function startGateway(options = {}) {
       if (o.statusCode) return send(o.statusCode, { message: o.statusMessage ?? "unavailable" });
       const sinceAt = new Date(query.get("since") ?? 0).getTime() || 0;
       const mine = received.filter((r) => r.at >= sinceAt);
-      const app = o.app && Date.now() - created >= (o.app.afterMs ?? 0) ? o.app : null; // traffic from the app itself
+      const app = appEvents.filter((e) => e.at <= Date.now() && e.at >= sinceAt);
+      const appTraces = new Set(app.flatMap((e) => e.traceIds));
       const body = {
         project_id: "p1", project_key: o.project, first_trace_received_at: o.firstTrace, last_trace_received_at: o.firstTrace,
         since: {
-          turns: mine.reduce((n, r) => n + r.turns, 0) + (app?.turns ?? 0), traces: mine.reduce((n, r) => n + r.traces, 0) + (app?.traces ?? 0),
-          ungrouped_turns: app?.ungrouped ?? 0, dropped_spans_reported: 0, errors: app?.errors ?? [], ...o.since,
+          turns: mine.reduce((n, r) => n + r.turns, 0) + app.reduce((n, e) => n + e.turns, 0), traces: mine.reduce((n, r) => n + r.traces, 0) + appTraces.size,
+          ungrouped_turns: app.reduce((n, e) => n + (e.ungrouped ?? 0), 0), dropped_spans_reported: 0, errors: app.flatMap((e) => e.errors ?? []), ...o.since,
         },
       };
       const ref = query.get("batch_id");
@@ -146,7 +153,7 @@ export async function startGateway(options = {}) {
     }
     return send(404, { message: "not_found" });
   });
-  return { url, requests, close, posts: () => requests.filter((r) => r.method === "POST"), gets: () => requests.filter((r) => r.method === "GET") };
+  return { url, started: created, requests, close, posts: () => requests.filter((r) => r.method === "POST"), gets: () => requests.filter((r) => r.method === "GET") };
 }
 
 /** A temporary project folder: a git repo that ignores `.env*` and `.dev.vars` unless `git: false`. */
