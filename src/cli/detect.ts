@@ -18,6 +18,7 @@ import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import * as envfile from "./envfile.js";
 import { scanJs } from "./jsscan.js";
 import type { JsScan } from "./jsscan.js";
+import { productionKeyGuidance } from "./production.js";
 import { findWrangler, isNext } from "./project.js";
 import type { Wrangler } from "./project.js";
 import { scanPython } from "./pyscan.js";
@@ -649,11 +650,11 @@ function makePlan(report: Json, lang: Lang, rawWorker: Wrangler | null, workerRe
     plan.push(`Run \`npx zoroval login\` (writes the key to ${file}, which must be git-ignored), then \`npx zoroval doctor\`.`);
   }
   if (report.deploy_files.length && lang !== "typescript") {
-    plan.push("Production: make a deploy key in the app and set ZOROVAL_INGEST_KEY in the host's secret settings yourself; the skill writes nothing there.");
+    plan.push(productionKeyGuidance());
   } else if (worker && hasTypescript) {
-    plan.push("Production: make a deploy key in the app and run `wrangler secret put ZOROVAL_INGEST_KEY` yourself; the skill writes nothing there.");
+    plan.push(productionKeyGuidance("worker"));
   } else if (hasTypescript && (nextProject || report.deploy_files.length)) {
-    plan.push("Production: make a deploy key in the app and add ZOROVAL_INGEST_KEY to the host's environment variables (for Vercel, the project's settings) yourself; the skill writes nothing there.");
+    plan.push(productionKeyGuidance(nextProject ? "next" : "node"));
   }
   return plan;
 }

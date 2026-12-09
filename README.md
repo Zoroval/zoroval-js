@@ -146,8 +146,14 @@ Next.js app and `.env` otherwise. It refuses a file that git tracks or does not 
 committed. Pick another file with `--file <path>` (the same as `--env-file`; on Node 20.6 or newer use `--file`,
 because Node reads `--env-file` itself and stops when that file does not exist yet).
 
-For production, add the key to your host yourself: `wrangler secret put ZOROVAL_INGEST_KEY` for a Worker, or the
-project's environment variables on Vercel. Make a separate key for production.
+For an authorized production deploy to the same Zoroval project and ingest endpoint, use the host's configured
+`ZOROVAL_INGEST_KEY` if present. Otherwise, transfer the key verified by `doctor` from `.env`, `.env.local` or
+`.dev.vars` through the host's secret settings without printing or committing it. For a Cloudflare Worker, use
+`wrangler secret put ZOROVAL_INGEST_KEY`. On Vercel, use the project's production environment variables.
+
+Start a new `login` and browser approval only if the user explicitly requests a separate production key or a
+different Zoroval project. Use a separate git-ignored file for that key and add `--replace` only to overwrite
+an existing entry in that file.
 
 `doctor` also checks that a Cloudflare Worker has the `nodejs_als` or `nodejs_compat` flag, and
 `npx zoroval doctor --wait 60` waits for your first real trace. `npx zoroval detect` lists what your project

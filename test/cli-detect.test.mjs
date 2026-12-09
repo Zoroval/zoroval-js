@@ -9,6 +9,10 @@ import { CLI, makeProject, runCli, startApp, SETUP_CODE } from "./cli-fakes.mjs"
 const fixtures = new URL("./fixtures/detect/", import.meta.url).pathname;
 const TS_ENV = { ".env": `OPENAI_API_KEY=${FAKE_SECRET}\nOTHER=1\n` };
 const WORKER_ENV = { ".dev.vars": `OPENAI_API_KEY=${FAKE_SECRET}\n`, ".dev.vars.staging": "X=1\n" };
+const productionStep = (settings) =>
+  "For an authorized production deploy to the same Zoroval project and ingest endpoint, use the host's configured `ZOROVAL_INGEST_KEY` if present. " +
+  `Otherwise, transfer the verified key from the local env file through ${settings} without printing or committing it. ` +
+  "Create a new key only if the user explicitly requests a separate production key or a different Zoroval project.";
 
 // A minimal environment: the developer's own OTEL_* or LANGCHAIN_* variables must not change a report.
 const detect = (dir, ...args) => {
@@ -24,10 +28,10 @@ const report = (name, env) => {
 };
 const KEYS = ["root", "services", "packages", "imports", "llm_calls", "tracing", "entry_points", "chat_id_candidates", "servers", "serverless", "env", "deploy_files", "ci_files", "collector_configs", "secrets_managers", "typescript", "cases", "explain_only", "notes", "plan"];
 
-// ------------------------------------------------------------------ Python: the same report as the Python CLI
+// ------------------------------------------------------------------ Python: the Python CLI report shape
 
 for (const name of ["python-app", "python-edge", "python-langfuse", "python-otel", "python-worker-forward"]) {
-  test(`${name}: the report equals the one the Python CLI wrote (snapshot of Python 0.2.0 output)`, () => {
+  test(`${name}: the report matches the expected output`, () => {
     const dir = prepareFixture(join(fixtures, name));
     const r = detect(dir, "--json");
     assert.equal(r.status, 0, r.stderr);
@@ -50,7 +54,7 @@ test("a Python project's report has the Python key order, and a text report like
   assert.ok(text.includes("- Run `zoroval login` (writes the key to the git-ignored env file), then `zoroval doctor`."));
 });
 
-test("a Python project's plan is the Python plan, word for word", () => {
+test("a deployed Python project's plan includes the SDK setup and production key reuse", () => {
   const { out } = report("python-app");
   assert.deepEqual(out.plan, [
     "Add `zoroval` to the Python dependencies.",
@@ -59,7 +63,7 @@ test("a Python project's plan is the Python plan, word for word", () => {
     "Call `zoroval.flush()` at the end of each serverless handler.",
     "Pre-fork servers: nothing extra; the SDK restarts its export thread after fork.",
     "Run `zoroval login` (writes the key to the git-ignored env file), then `zoroval doctor`.",
-    "Production: make a deploy key in the app and set ZOROVAL_INGEST_KEY in the host's secret settings yourself; the skill writes nothing there.",
+    productionStep("the host's secret settings"),
   ]);
 });
 
@@ -118,7 +122,7 @@ test("Worker with plain fetch and the nodejs_als flag: entry point, flag reporte
   assert.ok(out.plan.includes("Worker: wrap the default export in src/index.ts: `export default zoroval.withZoroval({ async fetch(request, env, ctx) { ... } })` (`import * as zoroval from \"zoroval\"`). It reads ZOROVAL_INGEST_KEY from the Worker's bindings and sends the trace after the response; no `init()` or `flush()` call is needed."));
   assert.ok(!out.plan.some((s) => s.includes("zoroval.init(") || s.includes("waitUntil")), "the plan says what the guide says: withZoroval, no init or flush");
   assert.ok(out.plan.includes("Run `npx zoroval login` (writes the key to .dev.vars, which must be git-ignored), then `npx zoroval doctor`."));
-  assert.ok(out.plan.includes("Production: make a deploy key in the app and run `wrangler secret put ZOROVAL_INGEST_KEY` yourself; the skill writes nothing there."));
+  assert.ok(out.plan.includes(productionStep("the production Worker's secret input (`wrangler secret put ZOROVAL_INGEST_KEY`)")));
   assert.ok(!out.plan.some((s) => s.includes("nodejs_als to compatibility_flags") || s.startsWith("Add `nodejs_als`")));
 });
 
@@ -167,7 +171,7 @@ test("Next.js app: route handlers and pages/api are entry points, openai call fo
   assert.deepEqual(out.typescript, { signals: [{ file: "instrumentation.ts", signal: "next_instrumentation_hook" }], nextjs: true });
   assert.ok(out.plan.some((s) => s.startsWith("Hand the flush to the platform: `after(() => zoroval.flush())`")));
   assert.ok(out.plan.includes("Run `npx zoroval login` (writes the key to .env.local, which must be git-ignored), then `npx zoroval doctor`."));
-  assert.ok(out.plan.some((s) => s.startsWith("Production:") && s.includes("Vercel")));
+  assert.ok(out.plan.includes(productionStep("the host's secret settings (for example, Vercel's production environment variables)")));
 });
 
 // ------------------------------------------------------------------ Anthropic and the Vercel AI SDK
@@ -203,7 +207,7 @@ test("Vercel AI SDK 7 app: no zoroval package, init() or flush(); @ai-sdk/otel w
     `In instrumentation.ts (Next.js runs its \`register()\`): \`registerTelemetry(new OpenTelemetry({ runtimeContext: true }))\` (\`registerTelemetry\` from \`ai\`, \`OpenTelemetry\` from \`@ai-sdk/otel\`), then ${EXPORTER}.`,
     "On each AI SDK call (`streamText`, `generateText`), pass the chat id: `runtimeContext: { sessionId: id }, telemetry: { functionId: \"chat\", includeRuntimeContext: { sessionId: true } }` (candidate at app/api/chat/route.ts:6). Do not use `experimental_telemetry` metadata: AI SDK 7 drops it.",
     "Run `npx zoroval login` (writes the key to .env.local, which must be git-ignored), then `npx zoroval doctor`.",
-    "Production: make a deploy key in the app and add ZOROVAL_INGEST_KEY to the host's environment variables (for Vercel, the project's settings) yourself; the skill writes nothing there.",
+    productionStep("the host's secret settings (for example, Vercel's production environment variables)"),
   ]);
   assert.ok(!out.plan.some((step) => /npm install zoroval|zoroval\.init\(|zoroval\.flush\(/.test(step)));
 });

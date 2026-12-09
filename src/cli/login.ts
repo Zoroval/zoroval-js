@@ -2,8 +2,7 @@
  * `zoroval login`: the device flow. Writes the key to a git-ignored env file.
  *
  * The key is never printed, logged or written to a tracked file. The device code is never written to
- * disk. Same steps, texts and exit codes as the Python CLI; the differences are the default env file
- * (by project type) and the closing "Next" line (the production step for that platform).
+ * disk. The device flow follows the Python CLI. The default env file and next steps vary by project type.
  */
 
 import { spawn } from "node:child_process";
@@ -15,6 +14,7 @@ import { postJson } from "./http.js";
 import type { Json } from "./http.js";
 import { projectInfo } from "./lang.js";
 import type { Kind } from "./lang.js";
+import { productionKeyGuidance } from "./production.js";
 import * as setupReport from "./setup-report.js";
 
 const SLOW_DOWN_STEP_S = 5; // RFC 8628: add 5 seconds after slow_down
@@ -69,14 +69,15 @@ const text = (value: unknown): string | null => (typeof value === "string" ? val
 
 /** The closing line: how the key reaches the running app, and the production step for the platform. */
 export function nextMessage(kind: Kind): string {
-  if (kind === "python") return `Next: load the env file in your app (for example python-dotenv) and run \`zoroval doctor\`.`;
+  const production = productionKeyGuidance(kind);
+  if (kind === "python") return `Next: load the env file in your app (for example python-dotenv) and run \`zoroval doctor\`. ${production}`;
   if (kind === "worker") {
-    return `Next: run \`${CMD} doctor\`. \`wrangler dev\` reads .dev.vars on its own. For production, make a key for production and run \`wrangler secret put ${envfile.KEY_VAR}\`.`;
+    return `Next: run \`${CMD} doctor\`. \`wrangler dev\` reads .dev.vars on its own. ${production}`;
   }
   if (kind === "next") {
-    return `Next: run \`${CMD} doctor\`. \`next dev\` reads .env.local on its own. For production, make a key for production and add ${envfile.KEY_VAR} to the Vercel project's environment variables.`;
+    return `Next: run \`${CMD} doctor\`. \`next dev\` reads .env.local on its own. ${production}`;
   }
-  return `Next: load the env file in your app (for example \`node --env-file=.env\` on Node 20.6 or newer, or dotenv) and run \`${CMD} doctor\`.`;
+  return `Next: load the env file in your app (for example \`node --env-file=.env\` on Node 20.6 or newer, or dotenv) and run \`${CMD} doctor\`. ${production}`;
 }
 
 export interface LoginOptions {
@@ -98,11 +99,11 @@ export async function run(o: LoginOptions, deps: Deps = defaultDeps()): Promise<
   // 1. Already set? Report presence only.
   if (!o.replace) {
     if (process.env[envfile.KEY_VAR]) {
-      say(`${envfile.KEY_VAR} is already set in the environment. Nothing to do (use --replace for a new key).`);
+      say(`${envfile.KEY_VAR} is already set in the environment. Nothing to do.`);
       return 0;
     }
     if (existsSync(envPath) && envfile.readNames(envPath).includes(envfile.KEY_VAR)) {
-      say(`${envfile.KEY_VAR} is already in ${envName}. Nothing to do (use --replace for a new key).`);
+      say(`${envfile.KEY_VAR} is already in ${envName}. Nothing to do.`);
       return 0;
     }
   }
