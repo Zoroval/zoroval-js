@@ -212,7 +212,7 @@
     "Call `zoroval.flush()` at the end of each serverless handler.",
     "Pre-fork servers: nothing extra; the SDK restarts its export thread after fork.",
     "Run `zoroval login` (writes the key to the git-ignored env file), then `zoroval doctor`.",
-    "Production: make a deploy key in the app and set ZOROVAL_INGEST_KEY in the host's secret settings yourself; the skill writes nothing there."
+    "For an authorized production deploy to the same Zoroval project and ingest endpoint, use the host's configured `ZOROVAL_INGEST_KEY` if present. Otherwise, transfer the verified key from the local env file through the host's secret settings without printing or committing it. Create a new key only if the user explicitly requests a separate production key or a different Zoroval project."
   ],
   "routes": [
     {

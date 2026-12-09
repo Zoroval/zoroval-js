@@ -309,7 +309,8 @@ test("a key already set: nothing to do, unless --replace", async () => {
   const app = await manualApp();
   let r = await login(app, dir, ["--no-browser"]);
   assert.equal(r.code, 0);
-  assert.match(r.stdout, /ZOROVAL_INGEST_KEY is already in \.env\. Nothing to do \(use --replace for a new key\)\./);
+  assert.match(r.stdout, /ZOROVAL_INGEST_KEY is already in \.env\. Nothing to do\./);
+  assert.doesNotMatch(r.stdout, /--replace/);
   assert.ok(!app.paths().includes("/api/agent-connect"));
   r = await login(app, dir, ["--no-browser", "--replace"]);
   assert.equal(r.code, 0, r.stdout);
@@ -336,8 +337,20 @@ test("the file is checked again after the wait: a file that became tracked is no
 
 // ------------------------------------------------------------------ which env file
 
-const NEXT_MESSAGE = /`next dev` reads \.env\.local on its own\. For production, make a key for production and add ZOROVAL_INGEST_KEY to the Vercel project's environment variables\./;
-const WORKER_MESSAGE = /`wrangler dev` reads \.dev\.vars on its own\. For production, make a key for production and run `wrangler secret put ZOROVAL_INGEST_KEY`\./;
+const NEXT_MESSAGE = /`next dev` reads \.env\.local on its own\..*Vercel's production environment variables/;
+const WORKER_MESSAGE = /`wrangler dev` reads \.dev\.vars on its own\..*`wrangler secret put ZOROVAL_INGEST_KEY`/;
+
+test("login guidance reuses the host key first and transfers the verified local key only if needed", () => {
+  for (const kind of ["python", "node", "next", "worker"]) {
+    const message = cli.nextMessage(kind);
+    assert.match(
+      message,
+      /to the same Zoroval project and ingest endpoint, use the host's configured `ZOROVAL_INGEST_KEY` if present\. Otherwise, transfer the verified key from the local env file through .* without printing or committing it\./,
+      kind,
+    );
+    assert.match(message, /Create a new key only if the user explicitly requests a separate production key or a different Zoroval project\./, kind);
+  }
+});
 
 for (const [label, files, expected, message] of [
   ["wrangler.toml", { "wrangler.toml": 'name = "w"\nmain = "src/index.ts"\n' }, ".dev.vars", WORKER_MESSAGE],
@@ -357,6 +370,7 @@ for (const [label, files, expected, message] of [
     assert.match(r.stdout, new RegExp(`Key written to ${expected.replace(".", "\\.")} as`));
     assert.ok(read(dir, expected).includes(KEY));
     assert.match(r.stdout, message);
+    assert.ok(!r.stdout.includes(KEY) && !r.stderr.includes(KEY));
     for (const other of [".env", ".env.local", ".dev.vars"].filter((n) => n !== expected)) assert.equal(existsSync(join(dir, other)), false);
     await app.close();
   });
