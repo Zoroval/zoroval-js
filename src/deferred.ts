@@ -23,13 +23,25 @@ const SLICE_MS = 2;
 const MEDIA = "data:[omitted]";
 const MIN_MEDIA = 256;
 
-/** Fields of a provider request that hold inline media: data URLs, and base64 beside a type or a format. */
-function isMedia(key: string, value: string, holder: Record<string, unknown>): boolean {
+const BASE64 = /^(?:data:[^,]{0,200};base64,)?[A-Za-z0-9+/=_\-\r\n]{128}/;
+
+/**
+ * Is this inline media, in one of the places where a provider request holds it? `holder` is the object
+ * with `key`, and `parent` the key that object sits under.
+ */
+function isMedia(key: string, value: string, holder: Record<string, unknown>, parent: string): boolean {
   if (value.length < MIN_MEDIA) return false;
-  if (key === "data") return holder.type === "base64" || typeof holder.format === "string";
-  if (key === "result") return holder.type === "image_generation_call";
-  return (key === "url" || key === "image_url" || key === "file_data") && (key === "file_data" || value.startsWith("data:"));
+  let place = false;
+  if (key === "data") place = holder.type === "base64" || parent === "input_audio";
+  else if (key === "file_data") place = parent === "file" || holder.type === "input_file";
+  else if (key === "result") place = holder.type === "image_generation_call";
+  else if (key === "url" || key === "image_url") place = value.startsWith("data:");
+  return place && BASE64.test(value);
 }
+
+/** What the model gave a tool is the app's data, whatever its fields are called. */
+const isToolInput = (key: string, holder: Record<string, unknown>): boolean =>
+  key === "arguments" || (key === "input" && String(holder.type).endsWith("tool_use"));
 
 /**
  * A copy the app cannot change, and about how many characters it holds. Throws for anything but plain
@@ -38,7 +50,7 @@ function isMedia(key: string, value: string, holder: Record<string, unknown>): b
 export function snapshot(value: unknown, request = false): [unknown, number] {
   let size = 0;
   const path: object[] = [];
-  const copy = (item: unknown): unknown => {
+  const copy = (item: unknown, media: boolean, parent = ""): unknown => {
     if (typeof item === "string") {
       size += item.length;
       return item;
@@ -52,35 +64,41 @@ export function snapshot(value: unknown, request = false): [unknown, number] {
     }
     path.push(item);
     let out: unknown;
-    if (list) out = item.map(copy);
+    if (list) out = item.map((one) => copy(one, media));
     else {
       const from = item as Record<string, unknown>;
       const to: Record<string, unknown> = {};
       for (const key of Object.keys(from)) {
         size += 8;
         const one = from[key];
-        to[key] = copy(request && typeof one === "string" && isMedia(key, one, from) ? MEDIA : one);
+        if (typeof one === "string") to[key] = copy(media && isMedia(key, one, from, parent) ? MEDIA : one, media);
+        else to[key] = copy(one, media && !isToolInput(key, from), key);
       }
       out = to;
     }
     path.pop();
     return out;
   };
-  return [copy(value), size];
+  return [copy(value, request), size];
 }
+
+const BASE64_JSON = /^(?:data:[^",]{0,200};base64,)?(?:[A-Za-z0-9+=_-]|\\?\/|\\[rn]){128}/;
+const AUDIO = /"input_audio"\s*:\s*\{(?:\s*"format"\s*:\s*"[^"]*"\s*,)?\s*"data"\s*:\s*"$/;
 
 /** The same for a request that is still JSON text. Text inside messages is never touched: its quotes are escaped. */
 export function withoutMedia(text: string): string {
   // Any field that can hold media comes with one of these. A search is fast when its first character is rare.
   if (![";base64,", '_audio"', '_generation_call"'].some((sign) => text.includes(sign))) return text;
-  const field = /"(?:url|image_url|file_data|data|result)"\s*:\s*"/g;
+  if (/"arguments"\s*:\s*[{[]/.test(text)) return text; // tool input that is not text: leave it alone
+  const field = /"(url|image_url|file_data|data|result)"\s*:\s*"/g;
   const parts: string[] = [];
   let from = 0;
-  while (field.exec(text)) {
+  for (let found; (found = field.exec(text)); ) {
     const start = field.lastIndex;
     const end = text.indexOf('"', start); // base64 and data URLs hold no quotes
     if (end < 0) break;
-    if (end - start >= MIN_MEDIA && /^(?:data:[^"]{0,100};base64,)?[A-Za-z0-9+/=\\]{100}/.test(text.slice(start, start + 256))) {
+    const before = found[1] === "data" ? text.slice(Math.max(0, start - 200), start) : "";
+    if (end - start >= MIN_MEDIA && (found[1] !== "data" || AUDIO.test(before)) && BASE64_JSON.test(text.slice(start, start + 512))) {
       parts.push(text.slice(from, start), MEDIA);
       from = end;
     }

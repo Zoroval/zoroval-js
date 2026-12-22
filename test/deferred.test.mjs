@@ -244,6 +244,40 @@ test("inline media is left out of the copy, and what is recorded about it stays 
   assert.deepEqual(JSON.parse(spans["chat claude"]["gen_ai.input.messages"])[0].parts[0], { type: "image", content: "[image omitted]" });
 });
 
+test("tool input and tool results are not taken for media", async () => {
+  const rows = "name,total\n" + "ana,12\n".repeat(60), b64 = "QUJD".repeat(200);
+  const inputs = [{ format: "csv", data: rows }, { file_data: rows }, { type: "base64", data: b64 }, { input_audio: { data: b64, format: "wav" } },
+    { file: { file_data: b64 } }, { url: `data:text/csv;base64,${b64}` }];
+  const image = { role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${b64}` } }, { type: "input_audio", input_audio: { format: "wav", data: b64 } }] };
+  const chat = (args) => [image,
+    { role: "assistant", tool_calls: inputs.map((value, i) => ({ id: `c${i}`, type: "function", function: { name: "save", arguments: args(value) } })) },
+    { role: "tool", tool_call_id: "c0", content: JSON.stringify(inputs[0]) }];
+  const claude = [
+    { role: "assistant", content: inputs.map((input, i) => ({ type: "tool_use", id: `t${i}`, name: "save", input })) },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t0", content: rows }, { type: "tool_result", tool_use_id: "t1", content: [{ type: "text", text: rows }] }] }];
+  const input = [
+    { type: "function_call", call_id: "f", name: "save", arguments: JSON.stringify(inputs[0]) },
+    { type: "function_call_output", call_id: "f", output: JSON.stringify(inputs[0]) }];
+  const results = [];
+  for (const redact of [undefined, (value) => value]) { // copied now and processed later, and processed at once
+    const gateway = await setup({ redact });
+    const client = zoroval.wrapOpenAI({ chat: { completions: { create: async () => reply() } }, responses: { create: async () => ({ output: [] }) } });
+    for (const [name, args] of [["text", JSON.stringify], ["object", (value) => value]]) {
+      await client.chat.completions.create({ model: `client ${name}`, messages: chat(args) });
+      await (await post(zoroval.wrapFetch(async () => json(reply())), { model: `fetch ${name}`, messages: chat(args) })).json();
+    }
+    await client.responses.create({ model: "responses", input });
+    await zoroval.wrapAnthropic({ messages: { create: async () => ({ content: [] }) } }).messages.create({ model: "claude", messages: claude });
+    results.push(Object.fromEntries(Object.entries(await sent(gateway)).map(([name, attrs]) => [name, attrs["gen_ai.input.messages"]])));
+    await zoroval.shutdown(1000);
+  }
+  assert.deepEqual(results[0], results[1]);
+  const count = (text) => [text.split("ana,12").length - 1, text.split(b64).length - 1];
+  assert.deepEqual(count(results[0]["chat claude"]), [240, 4]);
+  assert.deepEqual(count(results[0]["chat responses"]), [120, 0]);
+  for (const name of ["client text", "client object", "fetch text", "fetch object"]) assert.deepEqual(count(results[0][`chat ${name}`]), [180, 4], name);
+});
+
 test("a large object that holds itself is copied once, not a hundred times", async () => {
   const gateway = await setup();
   const input = { items: Array.from({ length: 20_000 }, (_, id) => ({ id })) };
