@@ -146,59 +146,54 @@ Next.js app and `.env` otherwise. It refuses a file that git tracks or does not 
 committed. Pick another file with `--file <path>` (the same as `--env-file`; on Node 20.6 or newer use `--file`,
 because Node reads `--env-file` itself and stops when that file does not exist yet).
 
-For an authorized production deploy to the same Zoroval project and ingest endpoint, use the host's configured
-`ZOROVAL_INGEST_KEY` if present. Otherwise, transfer the key verified by `doctor` from `.env`, `.env.local` or
-`.dev.vars` through the host's secret settings without printing or committing it. For a Cloudflare Worker, use
-`wrangler secret put ZOROVAL_INGEST_KEY`. On Vercel, use the project's production environment variables.
-
-Start a new `login` and browser approval only if the user explicitly requests a separate production key or a
-different Zoroval project. Use a separate git-ignored file for that key and add `--replace` only to overwrite
-an existing entry in that file.
+For production deployments, set `ZOROVAL_INGEST_KEY` in your host's secret manager (`wrangler secret put ZOROVAL_INGEST_KEY` for Cloudflare Workers, or project environment variables on Vercel). If you want a separate key or project for production, run `npx zoroval login --file <path>` into a separate git-ignored file (add `--replace` to overwrite an existing key in that file).
 
 `doctor` also checks that a Cloudflare Worker has the `nodejs_als` or `nodejs_compat` flag, and
 `npx zoroval doctor --wait 60` waits for your first real trace. `npx zoroval detect` lists what your project
 uses (add `--json` for a machine-readable report) and `npx zoroval logout` removes what `login` wrote. None of
 them prints your key or any value from your env files.
 
-## Speed
+## Performance and reliability
 
-Before a request leaves, Zoroval typically adds less than 1 ms, for prompts up to 1 MB, with built-in redaction on or off. During the call it only keeps a copy of your messages. Building the trace, redaction and sending happen after the call, and `wrapFetch` hands you the `Response` as soon as `fetch` does. A streamed reply of 500 chunks takes about 1 ms more in total.
+Tracing is non-blocking and fail-open. On the request path, the SDK captures message references and returns immediately (`wrapFetch` hands back the `Response` as soon as `fetch` resolves). Trace serialization, built-in redaction, and HTTP delivery happen after the call. Under sustained backpressure or network outages, the oldest queued traces are dropped rather than blocking your app, and counted in `zoroval.status()`.
 
-- On Node.js that work runs on the event loop in short slices. The built-in redaction needs about 2 ms of processor time per 100 KB of text on a laptop.
-- On Cloudflare Workers and Vercel Edge it runs inside `flush()`, after your response, and counts as CPU time of the request.
-- Your own `redact` function runs during the call, so it can read the state of the request. Prompts are then processed during the call, and its own time is added.
-- Each model call's span carries `zoroval.sdk.overhead_us`, the time the SDK took inside that call. On Workers and Edge, where the clock stands still while code runs, it is usually 0.
-- If traces arrive faster than they can be sent, the oldest are dropped and counted in `zoroval.status()`. Your calls do not wait.
+Runtime notes:
+
+- **Node.js:** Serialization and built-in redaction run asynchronously on the event loop in short slices so requests stay responsive.
+- **Cloudflare Workers and Vercel Edge:** Background work runs inside `flush()` (via `waitUntil` or Next.js `after()`) after the response is returned, and counts toward the platform's request CPU budget.
+- **Custom `redact` functions:** User-supplied `redact` callbacks run synchronously on the call path (so they can read request state) and add their own execution time to the call.
+
+Each model call span records `zoroval.sdk.overhead_us` (microseconds spent in the SDK on the call path; on Cloudflare Workers and Vercel Edge, where the runtime clock does not advance during synchronous execution, this is typically 0).
 
 ## Privacy
 
-Prompts, outputs and tool calls are sent as they are unless you turn on redaction.
+Prompts, outputs, and tool calls are sent as captured unless redaction is enabled.
 
-**Built-in redaction** is off by default. Turn it on with:
+**Built-in redaction** is off by default. Enable it with:
 
 ```ts
 zoroval.init({ redact: "basic" });
 ```
 
-Before anything leaves your app, it replaces these values with a label:
+Before data leaves your app, built-in redaction replaces the following patterns in-process:
 
-| Value | Label |
+| Pattern | Label |
 | --- | --- |
-| Payment card numbers: 13 to 19 digits that start like a card and pass the card check digit | `[CARD]` |
+| Luhn-validated payment card numbers (13 to 19 digits) | `[CARD]` |
 | Email addresses | `[EMAIL]` |
-| Phone numbers written with + and a country code, such as +91 98765 43210. Indian mobile numbers without + only when a phone word comes right before them (phone, mobile, mob, cell, contact, WhatsApp, call, ph, tel, "my number is") or they sit under a key such as phone, mobile, phone_number, contact or whatsapp | `[PHONE]` |
-| Aadhaar numbers: 12 digits that pass the Aadhaar check digit | `[AADHAAR]` |
+| International phone numbers with `+` and country code (e.g., `+91 98765 43210`), plus 10-digit Indian mobile numbers when preceded by a phone label or stored under a phone-related key | `[PHONE]` |
+| Verhoeff-validated 12-digit Aadhaar numbers | `[AADHAAR]` |
 | PAN numbers | `[PAN]` |
-| API keys and tokens with a known prefix (OpenAI, Anthropic, Stripe, Razorpay, GitHub, GitLab, AWS, Slack, Google, Hugging Face, npm, SendGrid, Zoroval), JWTs, bearer tokens and private keys | `[SECRET]` |
+| Known API keys and tokens (OpenAI, Anthropic, Stripe, Razorpay, GitHub, GitLab, AWS, Slack, Google, Hugging Face, npm, SendGrid, Zoroval), JWTs, bearer tokens, and private keys | `[SECRET]` |
 
-It finds these with or without spaces, dashes or line breaks, and in full-width or Indian-script digits. A 10-digit number on its own, or with only 0 or 91 in front, is kept: `8123456789` and `{ id: "9876543210" }` stay as they are, `call me on 98765 43210` and `{ phone: "9876543210" }` do not. A 12-digit number that could be Aadhaar is kept when a word such as order, PNR, invoice, AWB or tracking comes right before it or is its key, as in `{ orderId: "234567890124" }`. Numbers stored as numbers are left alone unless the key names a phone, mobile, card or Aadhaar field, as in `{ phone: 9876543210 }`.
+Matches handle spaces, hyphens, line breaks, and full-width or Indian-script digits. Bare numeric IDs without phone context (such as `{ id: "9876543210" }`) and 12-digit identifiers under order/tracking keys (such as `orderId`, `pnr`, `invoice`, `awb`, `tracking`) are preserved. Numeric values are left untouched unless stored under a phone, card, or Aadhaar key.
 
-It does not find names, addresses, health details, bank account or UPI IDs, landline numbers without +, or anything not in the table. It matches patterns, so it can miss a value written an unusual way, and it can replace an ID that happens to look like a card or Aadhaar number.
+Pattern-based redaction does not detect names, street addresses, health records, bank accounts, UPI IDs, or local landlines without a country code. Because matching is pattern-based, unusual formats may be missed and IDs matching card or Aadhaar checksums may be redacted.
 
-**Your own function:** `zoroval.init({ redact: fn })` passes each prompt, output and tool call through `fn`. To use both, `zoroval.init({ redact: ["basic", fn] })`: the built-in runs first and `fn` gets its output. If `fn` throws or returns `null`, that field is dropped, never sent raw.
+**Custom redaction:** Pass `zoroval.init({ redact: fn })` to scrub prompts, outputs, and tool calls with your own function, or `zoroval.init({ redact: ["basic", fn] })` to run built-in redaction first. If `fn` throws or returns `null`, that field is dropped rather than sent raw.
 
-- Redaction, built-in or your own function, also covers metadata, error messages and stop sequences. Your function gets a string for each error message and stop sequence. User ids, conversation ids, tags and span names are sent as you set them.
-- Redaction runs in your process. See [Speed](#speed).
+- Built-in redaction also applies to metadata and error messages. User IDs, conversation IDs, tags, and span names are sent as provided.
+- Redaction runs in-process (zero overhead when disabled). See [Performance and reliability](#performance-and-reliability).
 
 ## Options
 
