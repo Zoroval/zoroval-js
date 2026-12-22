@@ -389,6 +389,21 @@ for (const { label, OpenAI } of packages) {
     await gateway.close();
   });
 
+  test("a stream aborted before it is read ends its span, without an error, and flush() does not wait", async () => {
+    const gateway = await setup();
+    const openai = zoroval.wrapOpenAI(client());
+    const stream = await openai.chat.completions.create({ model: "gpt-test", stream: true, messages: [{ role: "user", content: "never mind" }] });
+    stream.controller.abort();
+    const started = performance.now();
+    await zoroval.flush(3000);
+    assert.ok(performance.now() - started < 1000);
+    const [g, ...rest] = gens(gateway);
+    assert.equal(rest.length, 0);
+    assert.equal(g.status, undefined);
+    assert.ok(!("error.type" in g.attrs));
+    await gateway.close();
+  });
+
   test("a streamed tool call from the openai package links the next tool() run", async () => {
     const gateway = await setup();
     const openai = zoroval.wrapOpenAI(client());

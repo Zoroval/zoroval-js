@@ -254,7 +254,7 @@ const isStream = (value: Json): boolean =>
  * the library's helpers treat such a stream as changed by the app.
  */
 function watchStream(stream: Json, gen: Generation, state: StreamState): void {
-  const latch = {};
+  const latch: { watcher?: unknown } = {};
   const watch = (key: string | symbol) => {
     const original = stream[key];
     stream[key] = () => watchIterator(original.call(stream), gen, state.observe, state.finish, latch);
@@ -262,6 +262,10 @@ function watchStream(stream: Json, gen: Generation, state: StreamState): void {
   const plain = typeof stream.iterator !== "function";
   if (!plain) watch("iterator");
   if (plain || Object.prototype.hasOwnProperty.call(stream, Symbol.asyncIterator)) watch(Symbol.asyncIterator);
+  // Aborted before anything read it: no iterator will report the end.
+  stream.controller?.signal?.addEventListener?.("abort", () => {
+    if (!latch.watcher) safe("stream.finish", () => state.finish());
+  }, { once: true });
 }
 
 /**

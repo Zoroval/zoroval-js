@@ -3,6 +3,7 @@
 ## 0.2.2
 
 - `wrapOpenAI` records streamed chat completions with `openai` 7.80.0 and newer. That release changed how chat streams are read, and they left no span. Responses streams and calls without streaming were not affected.
+- A stream that the app aborts before reading it ends its span at once. Before, it left no span and `flush()` waited for it.
 
 ## 0.2.1
 
