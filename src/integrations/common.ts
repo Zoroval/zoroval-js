@@ -162,19 +162,22 @@ type Iter = { next(...args: unknown[]): Promise<IteratorResult<Json>>; return?(v
 
 /**
  * Pass an async iterator's events through unchanged and give each to `observe`; `finish(error)` runs
- * once when the stream ends, fails, or the reader stops early (`break`, `return()`).
+ * once when the stream ends, fails, or the reader stops early (`break`, `return()`). Iterators that share
+ * a `latch` may be nested: only the first one read, the outermost, is watched, so no event counts twice.
  */
 export function watchIterator(
-  inner: Iter, gen: Generation, observe: (event: Json) => void, finish: (error?: unknown) => void,
+  inner: Iter, gen: Generation, observe: (event: Json) => void, finish: (error?: unknown) => void, latch: { watcher?: unknown } = {},
 ): Iter & { [Symbol.asyncIterator](): unknown } {
   let ended = false;
+  const watching = () => (latch.watcher ??= watcher) === watcher;
   const end = (error?: unknown) => {
-    if (ended) return;
+    if (ended || !watching()) return;
     ended = true;
     safe("stream.finish", () => finish(error));
   };
   const watcher = {
     async next(...args: unknown[]) {
+      if (!watching()) return inner.next(...args);
       let result: IteratorResult<Json>;
       try {
         result = await inner.next(...args);
@@ -242,18 +245,27 @@ const isStream = (value: Json): boolean =>
   value !== null && typeof value === "object" && !("choices" in value) && !("output" in value) && !("content" in value) &&
   (typeof value[Symbol.asyncIterator] === "function" || typeof value.iterator === "function");
 
-/** Watch the events of the provider's stream object in place; the app keeps reading the same object. */
+/**
+ * Watch the events of the provider's stream object in place; the app keeps reading the same object.
+ * The Stainless clients (openai, @anthropic-ai/sdk) keep the generator in `iterator`, which `for await`
+ * reaches through the class's Symbol.asyncIterator. Chat streams of openai 7 also have a
+ * Symbol.asyncIterator of their own: it reads `iterator` up to 7.79 (where `tee()` skips it) and the
+ * response body itself from 7.80. So both are watched, as one. A stream without its own is not given one:
+ * the library's helpers treat such a stream as changed by the app.
+ */
 function watchStream(stream: Json, gen: Generation, state: StreamState): void {
-  const watch = (make: () => Json) => () => watchIterator(make(), gen, state.observe, state.finish);
-  // The Stainless clients (openai, @anthropic-ai/sdk) keep the generator in `iterator`; `tee()` calls it
-  // directly, `for await` goes through Symbol.asyncIterator, which calls it too.
-  if (typeof stream.iterator === "function") {
-    const original = stream.iterator;
-    stream.iterator = watch(() => original.call(stream));
-  } else {
-    const original = stream[Symbol.asyncIterator];
-    stream[Symbol.asyncIterator] = watch(() => original.call(stream));
-  }
+  const latch: { watcher?: unknown } = {};
+  const watch = (key: string | symbol) => {
+    const original = stream[key];
+    stream[key] = () => watchIterator(original.call(stream), gen, state.observe, state.finish, latch);
+  };
+  const plain = typeof stream.iterator !== "function";
+  if (!plain) watch("iterator");
+  if (plain || Object.prototype.hasOwnProperty.call(stream, Symbol.asyncIterator)) watch(Symbol.asyncIterator);
+  // Aborted before anything read it: no iterator will report the end.
+  stream.controller?.signal?.addEventListener?.("abort", () => {
+    if (!latch.watcher) safe("stream.finish", () => state.finish());
+  }, { once: true });
 }
 
 /**

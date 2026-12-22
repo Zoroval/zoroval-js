@@ -373,6 +373,37 @@ for (const { label, OpenAI } of packages) {
     await gateway.close();
   });
 
+  test("chat.completions.stream() and withResponse(): one span each, every chunk counted once", async () => {
+    const gateway = await setup();
+    const openai = zoroval.wrapOpenAI(client());
+    const ask = (content) => ({ model: "gpt-test", messages: [{ role: "user", content }] });
+    const helper = await openai.chat.completions.stream(ask("from the helper")).finalChatCompletion();
+    assert.equal(helper.choices[0].message.content, "You said: from the helper");
+    const { data } = await openai.chat.completions.create({ ...ask("with response"), stream: true }).withResponse();
+    let text = "";
+    for await (const chunk of data) text += chunk.choices[0]?.delta?.content ?? "";
+    assert.equal(text, "You said: with response");
+    await zoroval.flush(3000);
+    const replies = gens(gateway).map((g) => parsed(g.attrs["gen_ai.output.messages"])[0].parts[0].content);
+    assert.deepEqual(replies.sort(), ["You said: from the helper", "You said: with response"]);
+    await gateway.close();
+  });
+
+  test("a stream aborted before it is read ends its span, without an error, and flush() does not wait", async () => {
+    const gateway = await setup();
+    const openai = zoroval.wrapOpenAI(client());
+    const stream = await openai.chat.completions.create({ model: "gpt-test", stream: true, messages: [{ role: "user", content: "never mind" }] });
+    stream.controller.abort();
+    const started = performance.now();
+    await zoroval.flush(3000);
+    assert.ok(performance.now() - started < 1000);
+    const [g, ...rest] = gens(gateway);
+    assert.equal(rest.length, 0);
+    assert.equal(g.status, undefined);
+    assert.ok(!("error.type" in g.attrs));
+    await gateway.close();
+  });
+
   test("a streamed tool call from the openai package links the next tool() run", async () => {
     const gateway = await setup();
     const openai = zoroval.wrapOpenAI(client());
