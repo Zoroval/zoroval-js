@@ -25,7 +25,7 @@ import {
 } from "../context.js";
 import type { GenerationHandle } from "../context.js";
 import type { Config } from "../config.js";
-import { Deferred, deferral } from "../deferred.js";
+import { Deferred, deferrable } from "../deferred.js";
 import { applyRedact, dumps, fit } from "../json.js";
 import type { Captured } from "../json.js";
 import { nowMs } from "../runtime.js";
@@ -113,6 +113,8 @@ export class Generation {
   private firstChunk: number | null = null;
   private done = false;
   private callsKnown = (): void => {};
+  private own = 0; // our own time inside the call, in ms: it runs from working() to idle()
+  private since: number | null = nowMs();
 
   constructor(provider: string, model: unknown, request: Record<string, AttrValue | null>, operation = "chat") {
     const modelName = given(model) ? String(model) : "";
@@ -129,9 +131,25 @@ export class Generation {
     return this.handle !== null;
   }
 
+  /** Our code runs from now, or from `since`, until idle(). */
+  working(since?: number): void {
+    this.since = since ?? this.since ?? nowMs();
+  }
+
+  /** The provider's or the app's code runs from now on. */
+  idle(): void {
+    if (this.since !== null) this.own += nowMs() - this.since;
+    this.since = null;
+  }
+
   /** Run the provider call with this span current. */
   run<T>(fn: () => T): T {
-    return this.handle ? this.handle.run(fn) : fn();
+    this.idle();
+    try {
+      return this.handle ? this.handle.run(fn) : fn();
+    } finally {
+      this.working();
+    }
   }
 
   content(key: string, value: unknown, build?: (value: Json) => unknown): void {
@@ -145,8 +163,7 @@ export class Generation {
   describeLater(size: number, read: () => CallRequest | null): void {
     const span = this.handle?.span;
     const cfg = getState()?.cfg;
-    const run = cfg && deferral(cfg);
-    if (!span || !run) return;
+    if (!span || !cfg || !deferrable(cfg)) return;
     const work = (span.deferred ??= new Deferred(cfg));
     work.size += size;
     work.prepare = () => {
@@ -154,8 +171,8 @@ export class Generation {
       if (!request) return false;
       const model = given(request.model) ? String(request.model) : "";
       span.name = `${span.name} ${model}`.trim();
-      Object.assign(span.attributes, run(() => clean(request.attributes, cfg)), { "gen_ai.request.model": model });
-      for (const [key, value, build] of request.content) if (given(value)) work.set(key, [value, 0], contentField(build), run);
+      Object.assign(span.attributes, clean(request.attributes, cfg), { "gen_ai.request.model": model });
+      for (const [key, value, build] of request.content) if (given(value)) work.set(key, [value, 0], contentField(build));
       return true;
     };
   }
@@ -208,6 +225,8 @@ export class Generation {
       internalError("generation.finish", error);
     } finally {
       safe("tool_calls.known", this.callsKnown);
+      this.idle();
+      span.setAttribute("zoroval.sdk.overhead_us", Math.min(Math.round(this.own * 1000), 60_000_000));
       handle.end();
     }
   }
@@ -232,6 +251,7 @@ export function watchIterator(
   const end = (error?: unknown) => {
     if (ended || !watching()) return;
     ended = true;
+    gen.working();
     safe("stream.finish", () => finish(error));
   };
   const watcher = {
@@ -246,8 +266,10 @@ export function watchIterator(
       }
       if (result.done) end();
       else {
+        gen.working();
         gen.markFirstChunk();
         safe("stream.observe", () => observe(result.value));
+        gen.idle();
       }
       return result;
     },
@@ -338,6 +360,7 @@ function observeCall(call: Json, gen: Generation, mapper: CallMapper, where: str
   const onValue = (value: Json) => {
     if (seen) return;
     seen = true;
+    gen.working();
     try {
       if (value === null) gen.finish(); // raw response: the app reads the bytes itself
       else if (isStream(value)) {
@@ -348,11 +371,14 @@ function observeCall(call: Json, gen: Generation, mapper: CallMapper, where: str
     } catch (error) {
       internalError(`${where}.finish`, error);
       gen.finish();
+    } finally {
+      gen.idle();
     }
   };
   const onError = (error: unknown) => {
     if (seen) return;
     seen = true;
+    gen.working();
     gen.fail(error);
   };
   const hook = (promise: Json): void => {
@@ -395,9 +421,11 @@ export function wrapMethod(owner: Json, method: string, mapper: CallMapper, wher
   if (typeof original !== "function" || (original as Json)[WRAPPED]) return;
   const wrapper: Fn = function (this: unknown, ...args) {
     if (!getState()) return original.apply(this, args);
+    const begun = nowMs();
     let gen: Generation | undefined;
     try {
       gen = mapper.start(args[0]);
+      gen.working(begun);
     } catch (error) {
       internalError(`${where}.start`, error);
     }
@@ -410,6 +438,7 @@ export function wrapMethod(owner: Json, method: string, mapper: CallMapper, wher
       throw error;
     }
     safe(`${where}.observe`, () => observeCall(call, gen!, mapper, where));
+    gen.idle();
     return call;
   };
   (wrapper as Json)[WRAPPED] = true;

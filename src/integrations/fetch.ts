@@ -17,6 +17,7 @@
  * - If a generation span is already open (`wrapOpenAI` over the same call), no second span is made.
  */
 
+import { nowMs } from "../runtime.js";
 import { getState, tracingOff } from "../state.js";
 import { FETCH_INNER, internalError, untracedFetch } from "../util.js";
 import { Generation, get } from "./common.js";
@@ -90,7 +91,7 @@ async function readBody(input: unknown, init: RequestInit | undefined): Promise<
 }
 
 /** Read server-sent events from a body, calling `onEvent` with each JSON payload. */
-async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (event: Json) => void): Promise<void> {
+async function readEvents(body: ReadableStream<Uint8Array>, gen: Generation, onEvent: (event: Json) => void): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -108,11 +109,13 @@ async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (event: Jso
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    gen.working(); // counted per chunk: the app reads its half of the stream at the same time
     buffer += decoder.decode(value, { stream: true });
     for (let at = buffer.search(/\r?\n\r?\n/); at >= 0; at = buffer.search(/\r?\n\r?\n/)) {
       dispatch(buffer.slice(0, at));
       buffer = buffer.slice(at).replace(/^\r?\n\r?\n/, "");
     }
+    gen.idle();
   }
   buffer += decoder.decode();
   if (buffer.trim()) dispatch(buffer);
@@ -149,7 +152,7 @@ function observeResponse(response: Response, gen: Generation, api: Api, signal?:
         const state = streamState(gen, api);
         let failure: unknown;
         try {
-          await readEvents(copy.body!, (event) => {
+          await readEvents(copy.body!, gen, (event) => {
             gen.markFirstChunk();
             try {
               state.observe(event);
@@ -201,6 +204,7 @@ export function wrapFetch(fetchFn?: FetchFn, options: WrapFetchOptions = {}): Fe
 }
 
 async function traced(base: FetchFn, hit: Match, input: RequestInfo | URL, init: RequestInit | undefined): Promise<Response> {
+  const begun = nowMs();
   let gen: Generation | undefined;
   try {
     const body = await readBody(input, init);
@@ -211,8 +215,13 @@ async function traced(base: FetchFn, hit: Match, input: RequestInfo | URL, init:
   if (!gen || !gen.active) return base(input, init);
   let response: Response;
   try {
-    response = await gen.run(() => base(input, init));
+    gen.working(begun);
+    const sent = gen.run(() => base(input, init));
+    gen.idle();
+    response = await sent;
+    gen.working();
   } catch (error) {
+    gen.working();
     gen.fail(error);
     throw error;
   }
@@ -226,5 +235,6 @@ async function traced(base: FetchFn, hit: Match, input: RequestInfo | URL, init:
     internalError("fetch.clone", error);
     gen.finish();
   }
+  gen.idle();
   return response;
 }

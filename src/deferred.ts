@@ -110,16 +110,11 @@ const breathe: Breathe = () => {
 /** Turns a raw value into what is sent. With `breathe` it may work in slices and return a promise. */
 export type FieldCapture = (value: unknown, cfg: Config, breathe?: Breathe) => Captured | Promise<Captured>;
 
-type Run = <T>(fn: () => T) => T;
-
 /**
- * Null when content must be captured during the call: the app's own redact function may read its
- * AsyncLocalStorage, and only Node can run it later in the same context.
+ * False when content must be captured during the call: the app's own redact function may read state of
+ * the request, and run later it could see other state and let raw text through.
  */
-export function deferral(cfg: Config): Run | null {
-  if (!cfg.redactMode?.includes("function")) return (fn) => fn();
-  return (RUNTIME.background && (RUNTIME.als as { snapshot?: () => Run } | undefined)?.snapshot?.()) || null;
-}
+export const deferrable = (cfg: Config): boolean => !cfg.redactMode?.includes("function");
 
 /** The content of one span that is still to be processed. */
 export class Deferred {
@@ -130,9 +125,9 @@ export class Deferred {
 
   constructor(readonly cfg: Config) {}
 
-  set(key: string, [value, size]: [unknown, number], capture: FieldCapture, run: Run): void {
+  set(key: string, [value, size]: [unknown, number], capture: FieldCapture): void {
     this.size += size;
-    this.fields.set(key, () => run(() => capture(value, this.cfg, breathe)));
+    this.fields.set(key, () => capture(value, this.cfg, breathe));
   }
 }
 

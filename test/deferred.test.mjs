@@ -1,7 +1,6 @@
 // Content is copied during a call and processed when the span is sent: what arrives must be what the app
 // had at that moment, redacted, and the app must get its reply without waiting for any of it.
 import assert from "node:assert/strict";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { test, afterEach } from "node:test";
 import * as zoroval from "../dist/node.js";
 import { KEY, startGateway } from "./gateway.mjs";
@@ -44,7 +43,9 @@ test("slices, one go, a client and plain fetch all record the same call", async 
           await client.chat.completions.create(request());
         }
       });
-      results.push((await sent(gateway))["chat m"]);
+      const span = (await sent(gateway))["chat m"];
+      delete span["zoroval.sdk.overhead_us"];
+      results.push(span);
       await zoroval.shutdown(1000);
     }
   }
@@ -131,13 +132,41 @@ test("a body that is not a JSON object leaves no span", async () => {
   assert.deepEqual(Object.keys(await sent(gateway)), ["turn"]);
 });
 
-test("the app's redact function runs in the async context of the call; if it throws, the field is dropped", async () => {
-  const tenant = new AsyncLocalStorage();
-  const gateway = await setup({ redact: (value) => { if (value === "bad") throw new Error("no"); return tenant.getStore(); } });
-  await tenant.run("acme", () => zoroval.turn({ input: "hi" }, (turn) => turn.setOutput("bad")));
-  const { turn } = await sent(gateway);
-  assert.equal(turn["zoroval.input"], '"acme"');
-  assert.ok(!("zoroval.output" in turn) && turn["zoroval.redacted"] === true);
+test("the app's redact function runs during the call; if it throws, the field is dropped", async () => {
+  let hide = true; // state of the request: run later, the function would let the text through
+  const gateway = await setup({ redact: (value) => { if (value === "bad") throw new Error("no"); return hide ? "[HIDDEN]" : value; } });
+  await zoroval.turn({ input: "hi" }, async (turn) => {
+    turn.setOutput("bad");
+    await (await post(zoroval.wrapFetch(async () => json({ id: "r1", choices: [] })), request())).json();
+  });
+  hide = false;
+  const spans = await sent(gateway);
+  assert.equal(spans.turn["zoroval.input"], '"[HIDDEN]"');
+  assert.equal(spans["chat m"]["gen_ai.input.messages"], '"[HIDDEN]"');
+  assert.ok(!("zoroval.output" in spans.turn) && spans.turn["zoroval.redacted"] === true);
+});
+
+test("overhead_us is our time inside the call only, and counts work that is done there", async () => {
+  const busy = (ms) => { for (const end = performance.now() + ms; performance.now() < end;); };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const events = `data: ${JSON.stringify({ choices: [{ delta: { content: "a" } }] })}\n\n`.repeat(3);
+  const measure = async (options) => {
+    const gateway = await setup(options);
+    const answer = { client: async () => { await wait(50); return { ...reply(), model: "client" }; }, stream: async function* () { for (let i = 0; i < 3; i++) { await wait(20); yield { choices: [] }; } } };
+    const client = zoroval.wrapOpenAI({ chat: { completions: { create: async (body) => (body.stream ? answer.stream() : answer.client()) } } });
+    await client.chat.completions.create({ ...request(), model: "client" });
+    for await (const event of await client.chat.completions.create({ ...request(), model: "stream", stream: true })) { void event; busy(20); }
+    await (await post(zoroval.wrapFetch(async () => { await wait(50); return json(reply()); }), { ...request(), model: "fetch" })).json();
+    await (await post(zoroval.wrapFetch(async () => { await wait(50); return new Response(events, { headers: { "content-type": "text/event-stream" } }); }), { ...request(), model: "sse" })).text();
+    const spans = await sent(gateway);
+    await zoroval.shutdown(1000);
+    return ["client", "stream", "fetch", "sse"].map((name) => spans[`chat ${name}`]["zoroval.sdk.overhead_us"]);
+  };
+  for (const value of await measure({})) assert.ok(Number.isInteger(value) && value > 0 && value < 20_000, String(value));
+  // Two input fields for every call; the output and its tool call too for the first.
+  const [client, ...rest] = await measure({ redact: (value) => { busy(15); return value; } });
+  assert.ok(client >= 60_000, String(client));
+  for (const value of rest) assert.ok(value >= 30_000, String(value));
 });
 
 test("the queue limit counts content that is not processed yet", async () => {

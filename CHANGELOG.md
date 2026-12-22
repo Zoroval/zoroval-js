@@ -6,7 +6,8 @@
 - `wrapFetch` returns the `Response` as soon as `fetch` does. Before, a reply that was not streamed was read to its end first. Tool runs are still linked to their tool calls, and `flush()` waits for the reply.
 - `wrapFetch` parses the request body after the call, not before it.
 - With many large prompts in flight, the event loop is held for much shorter times.
-- On Node.js 18.16 or newer, a `redact` function runs after the call, in the async context of the call. On Workers and Edge it still runs during the call.
+- Your own `redact` function still runs during the call.
+- Each model call's span carries `zoroval.sdk.overhead_us`, the time the SDK took inside that call.
 - `redact` now also covers the error message of a failed Responses reply, `setError("text")` and stop sequences. Your own `redact` function now also gets metadata and error messages, as the built-in did.
 - `benchmarks/call-overhead.mjs` measures what the SDK adds to a call.
 

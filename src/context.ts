@@ -23,7 +23,7 @@
  * "Error" (openai's `RateLimitError`), the way Python records `__qualname__`.
  */
 
-import { Deferred, deferral, mergeCaptured, snapshot } from "./deferred.js";
+import { Deferred, deferrable, mergeCaptured, snapshot } from "./deferred.js";
 import type { FieldCapture } from "./deferred.js";
 import { applyRedact, capture as captureValue, captureInSlices, dumps, fit, toPlain } from "./json.js";
 import type { Captured } from "./json.js";
@@ -183,10 +183,10 @@ export function contentAllowed(obs: Observation): boolean {
 
 type Build = (value: any) => unknown; // eslint-disable-line @typescript-eslint/no-explicit-any -- provider payloads
 
-/** Redact, serialize and cut `build(value)`. The app's own redact function gets the whole value, in one go. */
+/** Redact, serialize and cut `build(value)`. */
 export const contentField = (build: Build = (value) => value): FieldCapture => (value, cfg, breathe) => {
   const options = { redact: cfg.redact, limit: cfg.maxContentBytes };
-  return breathe && !cfg.redactMode?.includes("function") ? captureInSlices(build(value), options, breathe) : captureValue(build(value), options);
+  return breathe ? captureInSlices(build(value), options, breathe) : captureValue(build(value), options);
 };
 
 /** Capture `value` (or `build(value)`) into span attribute `key`, with redact and size cap flags. */
@@ -203,8 +203,7 @@ export function setField(span: Span, key: string, value: unknown, capture: Field
   const cfg = getState()?.cfg;
   if (!cfg || span.ended) return;
   span.deferred?.fields.delete(key); // set twice: the last value wins
-  const run = deferral(cfg);
-  if (run) {
+  if (deferrable(cfg)) {
     let copied: [unknown, number] | null = null;
     try {
       copied = snapshot(value, request);
@@ -212,7 +211,7 @@ export function setField(span: Span, key: string, value: unknown, capture: Field
       /* a class instance, a Map, a loop: captured now */
     }
     if (copied) {
-      (span.deferred ??= new Deferred(cfg)).set(key, copied, capture, run);
+      (span.deferred ??= new Deferred(cfg)).set(key, copied, capture);
       return;
     }
   }

@@ -20,7 +20,7 @@
  */
 
 import { currentConversationId, noteResponseChain } from "../context.js";
-import { deferral, withoutMedia } from "../deferred.js";
+import { deferrable, withoutMedia } from "../deferred.js";
 import { toPlain } from "../json.js";
 import { getState, tracingOff } from "../state.js";
 import type { AttrValue } from "../span.js";
@@ -429,8 +429,8 @@ export function startCallFromText(endpoint: Endpoint, text: string): Generation 
   };
   const cfg = getState()?.cfg;
   // Parsing a large body takes milliseconds, so it waits until the span is sent. Two things are needed
-  // now: a response chain, which groups the turn, and the app's redact function where it cannot run later.
-  if (!cfg || !deferral(cfg) || text.includes('"previous_response_id"')) {
+  // now: a response chain, which groups the turn, and what the app's own redact function is given.
+  if (!cfg || !deferrable(cfg) || text.includes('"previous_response_id"')) {
     const body = parse();
     return body && startCall(endpoint, body);
   }
