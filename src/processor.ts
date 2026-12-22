@@ -301,7 +301,7 @@ export class Processor {
       if (!batch) {
         // only held spans are left: a flush or shutdown waits out the grace, the background timer comes back by itself
         if (this.queue.length && (this.flushes.length || this.stopping)) {
-          await sleep(Math.max(this.heldUntil - nowMs(), 5), this.transport.signal);
+          await sleep(POLL_MS, this.transport.signal);
           continue;
         }
         return;
@@ -496,7 +496,7 @@ export class Processor {
         }
         // Only spans still held for a moment are left (a tool run waiting for its tool call): wait them out.
         if (this.heldUntil) {
-          await sleep(Math.max(this.heldUntil - nowMs(), 5), signal);
+          await sleep(POLL_MS, signal);
           continue;
         }
         return true; // everything queued before this flush is sent, or is in another flush's hands

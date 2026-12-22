@@ -218,8 +218,9 @@ async function traced(base: FetchFn, hit: Match, input: RequestInfo | URL, init:
   }
   try {
     // Our copy is read in the background; the app has its response at once. The open generation keeps
-    // flush() waiting for it. A tool that runs before its call is known here is linked when it is.
+    // flush() waiting for it, and a tool that runs before its call is known here is linked when it is.
     const signal = init?.signal ?? (typeof Request !== "undefined" && input instanceof Request ? input.signal : undefined);
+    gen.expectCalls(true);
     void observeResponse(response, gen, hit.api, signal);
   } catch (error) {
     internalError("fetch.clone", error);

@@ -20,7 +20,7 @@
  */
 
 import { currentConversationId, noteResponseChain } from "../context.js";
-import { deferral } from "../deferred.js";
+import { deferral, withoutMedia } from "../deferred.js";
 import { toPlain } from "../json.js";
 import { getState, tracingOff } from "../state.js";
 import type { AttrValue } from "../span.js";
@@ -434,6 +434,7 @@ export function startCallFromText(endpoint: Endpoint, text: string): Generation 
     const body = parse();
     return body && startCall(endpoint, body);
   }
+  text = withoutMedia(text);
   const inConversation = currentConversationId() !== null;
   const gen = new Generation(endpoint.provider, null, {});
   gen.describeLater(text.length, () => {

@@ -196,7 +196,7 @@ It does not find names, addresses, health details, bank account or UPI IDs, land
 
 **Your own function:** `zoroval.init({ redact: fn })` passes each prompt, output and tool call through `fn`. To use both, `zoroval.init({ redact: ["basic", fn] })`: the built-in runs first and `fn` gets its output. If `fn` throws or returns `null`, that field is dropped, never sent raw.
 
-- The built-in also cleans metadata and error messages. User ids, conversation ids, tags and span names are sent as you set them.
+- Redaction, built-in or your own function, also covers metadata, error messages and stop sequences. Your function gets a string for each error message and stop sequence. User ids, conversation ids, tags and span names are sent as you set them.
 - Redaction runs in your process. See [Speed](#speed).
 
 ## Options

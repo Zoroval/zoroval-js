@@ -7,6 +7,7 @@
 - `wrapFetch` parses the request body after the call, not before it.
 - With many large prompts in flight, the event loop is held for much shorter times.
 - On Node.js 18.16 or newer, a `redact` function runs after the call, in the async context of the call. On Workers and Edge it still runs during the call.
+- `redact` now also covers the error message of a failed Responses reply, `setError("text")` and stop sequences. Your own `redact` function now also gets metadata and error messages, as the built-in did.
 - `benchmarks/call-overhead.mjs` measures what the SDK adds to a call.
 
 ## 0.2.2

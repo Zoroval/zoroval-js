@@ -21,7 +21,7 @@
  */
 
 import {
-  contentAllowed, contentField, recordError, registerToolCalls, setContent, setField, startGeneration,
+  PENDING, contentAllowed, contentField, recordError, registerToolCalls, scrubText, setContent, setField, startGeneration,
 } from "../context.js";
 import type { GenerationHandle } from "../context.js";
 import type { Config } from "../config.js";
@@ -68,6 +68,12 @@ export interface FinishFields {
   error?: unknown;
 }
 
+/** Stop sequences are the app's text: they go through `redact` too. */
+function clean<T extends Record<string, AttrValue | null>>(request: T, cfg?: Config): T {
+  const stop = request["gen_ai.request.stop_sequences"];
+  return Array.isArray(stop) ? { ...request, "gen_ai.request.stop_sequences": stop.map((text) => scrubText(text, cfg)) } : request;
+}
+
 type ToolCall = { id?: unknown; name?: unknown; arguments?: unknown };
 
 /** Arguments are content: they go through `redact` like every other field, and are dropped when it throws. */
@@ -106,11 +112,12 @@ export class Generation {
   private started = nowMs();
   private firstChunk: number | null = null;
   private done = false;
+  private callsKnown = (): void => {};
 
   constructor(provider: string, model: unknown, request: Record<string, AttrValue | null>, operation = "chat") {
     const modelName = given(model) ? String(model) : "";
     const attrs: Record<string, AttrValue> = {};
-    for (const [key, value] of Object.entries(request)) if (value !== null && value !== undefined) attrs[key] = value;
+    for (const [key, value] of Object.entries(clean(request))) if (value !== null && value !== undefined) attrs[key] = value;
     this.handle = startGeneration(
       `${operation} ${modelName}`.trim(),
       { "gen_ai.operation.name": operation, "gen_ai.provider.name": provider, "gen_ai.request.model": modelName },
@@ -147,7 +154,7 @@ export class Generation {
       if (!request) return false;
       const model = given(request.model) ? String(request.model) : "";
       span.name = `${span.name} ${model}`.trim();
-      Object.assign(span.attributes, request.attributes, { "gen_ai.request.model": model });
+      Object.assign(span.attributes, run(() => clean(request.attributes, cfg)), { "gen_ai.request.model": model });
       for (const [key, value, build] of request.content) if (given(value)) work.set(key, [value, 0], contentField(build), run);
       return true;
     };
@@ -158,11 +165,20 @@ export class Generation {
   }
 
   setError(message: string): void {
-    this.handle?.span.setError(message.slice(0, 32768));
+    this.handle?.span.setError(scrubText(message.slice(0, 32768)));
   }
 
   markFirstChunk(): void {
     if (this.firstChunk === null) this.firstChunk = nowMs();
+  }
+
+  /**
+   * The app has the reply, or its stream, before the tool calls in it are known: tool runs wait for finish().
+   * `anyTurn`: also those of later turns in the conversation, for a reply that is read in the background.
+   */
+  expectCalls(anyTurn: boolean): void {
+    const obs = this.handle?.obs;
+    if (obs) this.callsKnown = PENDING.expect({ traceId: obs.traceId, conversation: anyTurn ? obs.conversationId : null });
   }
 
   finish(fields: FinishFields = {}): void {
@@ -191,6 +207,7 @@ export class Generation {
     } catch (error) {
       internalError("generation.finish", error);
     } finally {
+      safe("tool_calls.known", this.callsKnown);
       handle.end();
     }
   }
@@ -323,7 +340,10 @@ function observeCall(call: Json, gen: Generation, mapper: CallMapper, where: str
     seen = true;
     try {
       if (value === null) gen.finish(); // raw response: the app reads the bytes itself
-      else if (isStream(value)) watchStream(value, gen, mapper.stream(gen));
+      else if (isStream(value)) {
+        gen.expectCalls(false);
+        watchStream(value, gen, mapper.stream(gen));
+      }
       else mapper.finish(gen, value);
     } catch (error) {
       internalError(`${where}.finish`, error);

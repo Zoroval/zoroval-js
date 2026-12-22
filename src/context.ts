@@ -25,11 +25,10 @@
 
 import { Deferred, deferral, mergeCaptured, snapshot } from "./deferred.js";
 import type { FieldCapture } from "./deferred.js";
-import { capture as captureValue, captureInSlices, dumps, fit, toPlain } from "./json.js";
+import { applyRedact, capture as captureValue, captureInSlices, dumps, fit, toPlain } from "./json.js";
 import type { Captured } from "./json.js";
 import type { Config } from "./config.js";
 import type { Processor } from "./processor.js";
-import { redactText, redactValue } from "./redact.js";
 import { RUNTIME, nowMs } from "./runtime.js";
 import type { AlsLike } from "./runtime.js";
 import { sampleKey, sampleKeep } from "./processor.js";
@@ -193,11 +192,14 @@ export const contentField = (build: Build = (value) => value): FieldCapture => (
 /** Capture `value` (or `build(value)`) into span attribute `key`, with redact and size cap flags. */
 export function setContent(obs: Observation, key: string, value: unknown, build?: Build): void {
   if (!obs.span || value === null || value === undefined || !contentAllowed(obs)) return;
-  setField(obs.span, key, value, contentField(build));
+  setField(obs.span, key, value, contentField(build), build !== undefined);
 }
 
-/** Copy `value` now and capture it when the span is sent; at once if it cannot be copied. */
-export function setField(span: Span, key: string, value: unknown, capture: FieldCapture): void {
+/**
+ * Copy `value` now and capture it when the span is sent; at once if it cannot be copied. `request`: it is
+ * part of a provider request, whose inline media is never recorded and so not kept either.
+ */
+export function setField(span: Span, key: string, value: unknown, capture: FieldCapture, request = false): void {
   const cfg = getState()?.cfg;
   if (!cfg || span.ended) return;
   span.deferred?.fields.delete(key); // set twice: the last value wins
@@ -205,7 +207,7 @@ export function setField(span: Span, key: string, value: unknown, capture: Field
   if (run) {
     let copied: [unknown, number] | null = null;
     try {
-      copied = snapshot(value);
+      copied = snapshot(value, request);
     } catch {
       /* a class instance, a Map, a loop: captured now */
     }
@@ -217,31 +219,15 @@ export function setField(span: Span, key: string, value: unknown, capture: Field
   mergeCaptured(span.attributes, key, capture(value, cfg) as Captured); // no pauses asked for: never a promise
 }
 
-function builtinOn(): boolean {
-  return (getState()?.cfg.redactMode ?? "").startsWith("basic");
-}
-
-/** Built-in rules on free text the redact hook does not see (error messages, stacks). */
-function scrubText(text: string): string {
-  if (!builtinOn()) return text;
-  try {
-    return redactText(text);
-  } catch {
-    addCount("redactErrors");
-    return "[not sent: redaction failed]";
-  }
+/** The redact hook on short text outside the content fields: error messages, stacks, stop sequences. */
+export function scrubText(text: string, cfg = getState()?.cfg): string {
+  const [value, , ok] = applyRedact(cfg?.redact ?? null, text);
+  return ok ? (typeof value === "string" ? value : dumps(value)) : "[not sent: redaction failed]";
 }
 
 function metadataField(metadata: unknown, cfg: Config): Captured {
-  let value = metadata;
-  if (cfg.redactMode?.startsWith("basic")) {
-    try {
-      value = redactValue(metadata);
-    } catch {
-      addCount("redactErrors"); // cannot scan: send nothing rather than raw values
-      return { text: null, redacted: false, truncatedBytes: 0 };
-    }
-  }
+  const [value, , ok] = applyRedact(cfg.redact, metadata);
+  if (!ok) return { text: null, redacted: false, truncatedBytes: 0 }; // send nothing rather than raw values
   const [text, cut] = fit(dumps(value), cfg.maxMetadataBytes);
   return { text, redacted: false, truncatedBytes: cut };
 }
@@ -303,27 +289,42 @@ export function recordError(span: Span, error: unknown): void {
 
 // ---------------------------------------------------------------------------- pending tool calls
 
-interface PendingCall {
+interface Place {
+  traceId: string;
+  conversation: string | null;
+}
+
+interface PendingCall extends Place {
   id: string;
   name: string;
   arguments: unknown;
-  traceId: string;
-  conversation: string | null;
   at: number;
 }
+
+interface WaitingRun extends Place {
+  span: Span;
+  name: string;
+  args: unknown;
+  replies: Set<Place>;
+}
+
+const near = (a: Place, b: Place) => a.traceId === b.traceId || (a.conversation !== null && a.conversation === b.conversation);
 
 /**
  * Tool calls the model asked for and no tool() run has claimed yet. Keyed by trace id and
  * conversation id, so a match never crosses users or requests.
+ *
+ * The app can have a reply before its calls are known here (`wrapFetch` reads its own copy). A tool that
+ * starts then waits for that reply, so it is never linked to an older call of the same name.
  */
 class PendingCalls {
   static readonly TTL_MS = 600_000;
-  /** An unlinked tool run is kept back from export this long (a quarter second), so a streamed reply that registers its calls just after can still link it. */
-  static readonly GRACE_MS = 250;
+  /** A tool run that ended is kept back from export at most this long while the reply is still being read. */
+  static readonly HOLD_MS = 2_000;
   static readonly LIMIT = 1024;
   private items: PendingCall[] = [];
-  /** Tool runs that ended before the model's call was registered (a streamed reply is read in the background). */
-  private orphans: { span: Span; name: string; args: unknown; traceId: string; conversation: string | null; at: number }[] = [];
+  private replies = new Set<Place>(); // replies the app has and we have not read to the end
+  private waiting: WaitingRun[] = [];
 
   add(calls: readonly { id?: string; name?: string; arguments?: unknown }[], traceId: string, conversation: string | null): void {
     const now = Date.now();
@@ -333,38 +334,56 @@ class PendingCalls {
       }
     }
     this.prune(now);
-    this.link(now);
   }
 
-  /** Remember a finished tool run that found no call to link to; a later registration may fill it in. */
-  orphan(span: Span, name: string, args: unknown, traceId: string, conversation: string | null): void {
-    span.holdUntil = nowMs() + PendingCalls.GRACE_MS;
-    this.orphans.push({ span, name, args, traceId, conversation, at: Date.now() });
-    this.orphans = this.orphans.slice(-256);
+  /** The app has a reply whose calls are not known yet. Returns what to run when they are. */
+  expect(reply: Place): () => void {
+    this.replies.add(reply);
+    return () => {
+      this.replies.delete(reply);
+      this.waiting = this.waiting.filter((run) => {
+        run.replies.delete(reply);
+        if (run.replies.size) return true;
+        this.link(run, this.claim(run));
+        return false;
+      });
+    };
   }
 
-  private link(now: number): void {
-    if (!this.orphans.length) return;
-    this.orphans = this.orphans.filter((o) => {
-      const id = this.claim(o.name, o.args, o.traceId, o.conversation);
-      if (id === null) return now - o.at < PendingCalls.TTL_MS;
-      o.span.attributes["gen_ai.tool.call.id"] = id; // the span has ended but is still queued
-      o.span.holdUntil = 0;
-      return false;
-    });
+  /** Link a tool run that starts now to its call: at once, or when the replies it may come from are read. */
+  start(span: Span, name: string, args: unknown, conversation: string | null): void {
+    const run: WaitingRun = { span, name, args, traceId: span.traceId, conversation, replies: new Set() };
+    for (const reply of this.replies) if (near(reply, run)) run.replies.add(reply);
+    if (!run.replies.size) return this.link(run, this.claim(run));
+    // A reply of another turn is still being read: a call of this turn with these arguments is the one.
+    if (![...run.replies].some((reply) => reply.traceId === run.traceId)) {
+      const id = this.claim(run, true);
+      if (id !== null) return this.link(run, id);
+    }
+    span.holdUntil = Infinity;
+    this.waiting = [...this.waiting, run].slice(-256);
+  }
+
+  /** The tool run ended: from now on it waits HOLD_MS at most. */
+  ended(span: Span): void {
+    if (span.holdUntil) span.holdUntil = nowMs() + PendingCalls.HOLD_MS;
+  }
+
+  private link({ span }: WaitingRun, id: string | null): void {
+    span.holdUntil = 0;
+    if (id !== null) span.attributes["gen_ai.tool.call.id"] = id; // the span may have ended; it is still queued
   }
 
   private prune(now: number): void {
     this.items = this.items.filter((i) => now - i.at < PendingCalls.TTL_MS).slice(-PendingCalls.LIMIT);
   }
 
-  claim(name: string, args: unknown, traceId: string, conversation: string | null): string | null {
+  /** `exact`: only a call of the same trace with the same arguments. */
+  private claim(run: WaitingRun, exact = false): string | null {
     this.prune(Date.now());
-    let candidates = this.items.filter(
-      (i) => i.name === name && (i.traceId === traceId || (conversation !== null && i.conversation === conversation)),
-    );
-    if (candidates.length > 1 && args !== undefined && args !== null) {
-      candidates = candidates.filter((i) => sameArguments(i.arguments, args));
+    let candidates = this.items.filter((i) => i.name === run.name && (exact ? i.traceId === run.traceId : near(i, run)));
+    if (exact || (candidates.length > 1 && run.args !== undefined && run.args !== null)) {
+      candidates = candidates.filter((i) => sameArguments(i.arguments, run.args));
     }
     if (candidates.length !== 1) return null; // none, or ambiguous: never pair by position
     this.items.splice(this.items.indexOf(candidates[0]!), 1);
@@ -373,7 +392,8 @@ class PendingCalls {
 
   clear(): void {
     this.items = [];
-    this.orphans = [];
+    this.replies.clear();
+    this.waiting = [];
   }
 }
 
@@ -471,7 +491,7 @@ export class Observation {
     guard("setError", () => {
       if (!this.span) return;
       if (error instanceof Error) recordError(this.span, error);
-      else this.span.setError(String(error).slice(0, 32768));
+      else this.span.setError(scrubText(String(error).slice(0, 32768)));
     }, undefined);
   }
 
@@ -501,8 +521,6 @@ interface SpanSpec {
 }
 
 interface Started {
-  /** Set for a tool with no explicit call id: what to claim again when the tool ends. */
-  claim?: { name: string; args: unknown };
   /** Roots only: releases the open-turn count `flush()` waits on. */
   release?: () => void;
   obs: Observation;
@@ -546,14 +564,12 @@ function startSpan(spec: SpanSpec): Started | null {
   }
   const span = new Span(name, KIND_INTERNAL, store.span, attrs);
   const obs = new Observation(span, kind, isRoot, scope?.id ?? null);
-  let claim: Started["claim"];
   if (isRoot) obs.inherited = scope === null && GEN_AI_CONVERSATION_ID in attrs;
   const metadata = isRoot ? { ...(scope?.metadata ?? {}), ...(spec.metadata ?? {}) } : spec.metadata;
   if (metadata && Object.keys(metadata).length) obs.setMetadata(metadata);
   if (kind === "tool") {
-    const callId = spec.callId ?? PENDING.claim(spec.name ?? "", spec.arguments, span.traceId, scope?.id ?? null);
-    if (callId) span.setAttribute("gen_ai.tool.call.id", String(callId));
-    else if (spec.callId === undefined) claim = { name: spec.name ?? "", args: spec.arguments };
+    if (spec.callId) span.setAttribute("gen_ai.tool.call.id", String(spec.callId));
+    else if (spec.callId === undefined || spec.callId === null) PENDING.start(span, spec.name ?? "", spec.arguments, scope?.id ?? null);
     if (spec.captureInput !== false && spec.arguments !== undefined && spec.arguments !== null) {
       setContent(obs, "gen_ai.tool.call.arguments", spec.arguments);
     }
@@ -561,20 +577,14 @@ function startSpan(spec: SpanSpec): Started | null {
     setContent(obs, INPUT, spec.input);
   }
   const release = isRoot ? holdOpen(state.processor, OPEN_ROOT_MS) : undefined;
-  return { obs, span, claim, release, store: { conversation: scope, root: isRoot ? obs : store.root, span, test: store.test } };
+  return { obs, span, release, store: { conversation: scope, root: isRoot ? obs : store.root, span, test: store.test } };
 }
 
 function finishSpan(started: Started, error: unknown, failed: boolean): void {
   const { span, obs } = started;
   try {
     if (failed) recordError(span, error);
-    // A streamed reply registers its tool calls when it ends, which can be after the tool started or ended.
-    if (obs.kind === "tool" && !("gen_ai.tool.call.id" in span.attributes) && started.claim) {
-      const { name, args } = started.claim;
-      const callId = PENDING.claim(name, args, span.traceId, obs.conversationId);
-      if (callId) span.setAttribute("gen_ai.tool.call.id", String(callId));
-      else PENDING.orphan(span, name, args, span.traceId, obs.conversationId);
-    }
+    PENDING.ended(span);
     if (obs.isRoot) span.setAttribute(GROUPING, groupingOf(obs));
     if (span.end()) getState()?.processor.onEnd(span);
   } catch (inner) {

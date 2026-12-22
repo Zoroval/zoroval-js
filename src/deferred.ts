@@ -19,30 +19,74 @@ const TRUNCATED = "zoroval.truncated_bytes";
 const MAX_DEPTH = 100;
 const SLICE_MS = 2;
 
-/** A copy the app cannot change, and about how many characters it holds. Throws for anything but plain data. */
-export function snapshot(value: unknown): [unknown, number] {
+/** What stands in for a long inline image, audio clip or file. The mappers turn it into their placeholder. */
+const MEDIA = "data:[omitted]";
+const MIN_MEDIA = 256;
+
+/** Fields of a provider request that hold inline media: data URLs, and base64 beside a type or a format. */
+function isMedia(key: string, value: string, holder: Record<string, unknown>): boolean {
+  if (value.length < MIN_MEDIA) return false;
+  if (key === "data") return holder.type === "base64" || typeof holder.format === "string";
+  if (key === "result") return holder.type === "image_generation_call";
+  return (key === "url" || key === "image_url" || key === "file_data") && (key === "file_data" || value.startsWith("data:"));
+}
+
+/**
+ * A copy the app cannot change, and about how many characters it holds. Throws for anything but plain
+ * data. `request`: inline media, which is never recorded, is left out, so it is not kept in memory.
+ */
+export function snapshot(value: unknown, request = false): [unknown, number] {
   let size = 0;
-  const copy = (item: unknown, depth: number): unknown => {
+  const path: object[] = [];
+  const copy = (item: unknown): unknown => {
     if (typeof item === "string") {
       size += item.length;
       return item;
     }
-    if (item === null || typeof item !== "object") {
-      size += 8;
-      return item;
-    }
-    if (depth > MAX_DEPTH) throw new TypeError("not plain data");
-    if (Array.isArray(item)) return item.map((one) => copy(one, depth + 1));
+    size += 8;
+    if (item === null || typeof item !== "object") return item;
     const proto = Object.getPrototypeOf(item);
-    if ((proto && proto !== Object.prototype) || Object.hasOwn(item, "__proto__")) throw new TypeError("not plain data");
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(item)) {
-      size += 8;
-      out[key] = copy((item as Record<string, unknown>)[key], depth + 1);
+    const list = Array.isArray(item);
+    if (path.length > MAX_DEPTH || path.includes(item) || (!list && proto && proto !== Object.prototype) || Object.hasOwn(item, "__proto__")) {
+      throw new TypeError("not plain data");
     }
+    path.push(item);
+    let out: unknown;
+    if (list) out = item.map(copy);
+    else {
+      const from = item as Record<string, unknown>;
+      const to: Record<string, unknown> = {};
+      for (const key of Object.keys(from)) {
+        size += 8;
+        const one = from[key];
+        to[key] = copy(request && typeof one === "string" && isMedia(key, one, from) ? MEDIA : one);
+      }
+      out = to;
+    }
+    path.pop();
     return out;
   };
-  return [copy(value, 0), size];
+  return [copy(value), size];
+}
+
+/** The same for a request that is still JSON text. Text inside messages is never touched: its quotes are escaped. */
+export function withoutMedia(text: string): string {
+  // Any field that can hold media comes with one of these. A search is fast when its first character is rare.
+  if (![";base64,", '_audio"', '_generation_call"'].some((sign) => text.includes(sign))) return text;
+  const field = /"(?:url|image_url|file_data|data|result)"\s*:\s*"/g;
+  const parts: string[] = [];
+  let from = 0;
+  while (field.exec(text)) {
+    const start = field.lastIndex;
+    const end = text.indexOf('"', start); // base64 and data URLs hold no quotes
+    if (end < 0) break;
+    if (end - start >= MIN_MEDIA && /^(?:data:[^"]{0,100};base64,)?[A-Za-z0-9+/=\\]{100}/.test(text.slice(start, start + 256))) {
+      parts.push(text.slice(from, start), MEDIA);
+      from = end;
+    }
+    field.lastIndex = end;
+  }
+  return from ? [...parts, text.slice(from)].join("") : text;
 }
 
 type Breathe = () => Promise<void> | undefined;

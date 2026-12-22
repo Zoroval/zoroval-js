@@ -147,3 +147,101 @@ test("the queue limit counts content that is not processed yet", async () => {
   assert.ok(zoroval.status().queueBytes <= 300_000);
   assert.deepEqual(Object.keys(await sent(gateway)), ["t3", "t4"]);
 });
+
+const pay = (id, args) => json({ id: "r", model: "m", choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: [{ id, function: { name: "pay", arguments: JSON.stringify(args) } }] } }] });
+const drain = async (response) => { const reader = response.body.getReader(); while (!(await reader.read()).done); };
+const toolIds = (gateway) => gateway.spans().filter((s) => s.name === "execute_tool pay").map((s) => s.attrs["gen_ai.tool.call.id"]);
+
+test("a tool is never linked to an older unclaimed call of the same name", async () => {
+  const gateway = await setup();
+  let n = 0;
+  const traced = zoroval.wrapFetch(async () => pay(`call_${++n}`, { n }));
+  for (let i = 0; i < 10; i++) {
+    await zoroval.conversation(`c${i}`, async () => {
+      await zoroval.turn({}, async () => drain(await post(traced, request()))); // the app refuses this call
+      await zoroval.turn({}, async () => {
+        await drain(await post(traced, request()));
+        zoroval.tool("pay", { arguments: { n } }, () => "ok"); // before our copy of the reply is read
+      });
+    });
+  }
+  assert.equal(await zoroval.flush(3000), true);
+  assert.deepEqual(toolIds(gateway), Array.from({ length: 10 }, (_, i) => `call_${2 * i + 2}`));
+  await gateway.close();
+});
+
+test("a slow reply of an earlier turn does not hold up a tool of this turn", async () => {
+  const gateway = await setup({ flushIntervalMs: 20 });
+  let end;
+  const slow = () => new Response(new ReadableStream({ start(c) { end = () => c.close(); } }), { headers: { "content-type": "text/event-stream" } });
+  let first = true;
+  const traced = zoroval.wrapFetch(async () => (first ? ((first = false), slow()) : pay("call_2", { n: 2 })));
+  await zoroval.conversation("c", async () => {
+    await zoroval.turn({}, () => post(traced, request())); // never read by the app, still open at the provider
+    await zoroval.turn({}, async () => {
+      await (await post(traced, request())).json();
+      await new Promise((r) => setTimeout(r, 5));
+      zoroval.tool("pay", { arguments: { n: 2 } }, () => "ok");
+    });
+  });
+  for (let i = 0; i < 40 && !toolIds(gateway).length; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(toolIds(gateway), ["call_2"], "sent with its id while the first reply is still open");
+  end();
+  await zoroval.flush(3000);
+  await gateway.close();
+});
+
+test("inline media is left out of the copy, and what is recorded about it stays the same", async () => {
+  const data = "A".repeat(3_000_000);
+  const content = [
+    { type: "text", text: 'see {"url": "data:image/png;base64,' + "B".repeat(400) + '"}' },
+    { type: "image_url", image_url: { url: `data:image/png;base64,${data}` } },
+    { type: "input_audio", input_audio: { data, format: "wav" } },
+    { type: "file", file: { file_data: `data:application/pdf;base64,${data}` } },
+  ];
+  const messages = [{ role: "user", content }, { role: "assistant", content: "ok" }];
+  const claude = [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data } }, { type: "text", text: "hi" }] }];
+  const gateway = await setup({ maxQueueBytes: 100_000, flushIntervalMs: 60_000 });
+  await zoroval.wrapOpenAI({ chat: { completions: { create: async () => reply() } } }).chat.completions.create({ model: "client", messages });
+  await post(zoroval.wrapFetch(async () => json(reply())), { model: "fetch", messages });
+  await zoroval.wrapAnthropic({ messages: { create: async () => ({ content: [] }) } }).messages.create({ model: "claude", messages: claude });
+  const spans = await sent(gateway);
+  assert.equal(zoroval.status().spansDropped, 0);
+  assert.equal(spans["chat client"]["gen_ai.input.messages"], spans["chat fetch"]["gen_ai.input.messages"]);
+  const [user, answer] = JSON.parse(spans["chat fetch"]["gen_ai.input.messages"]);
+  assert.equal(user.parts[0].content, content[0].text, "text that only looks like media is kept");
+  assert.deepEqual(user.parts.slice(1), [{ type: "image", content: "[image omitted]" }, { type: "audio", content: "[audio omitted]" }, { type: "file", content: "[file omitted]" }]);
+  assert.equal(answer.parts[0].content, "ok");
+  assert.deepEqual(JSON.parse(spans["chat claude"]["gen_ai.input.messages"])[0].parts[0], { type: "image", content: "[image omitted]" });
+});
+
+test("a large object that holds itself is copied once, not a hundred times", async () => {
+  const gateway = await setup();
+  const input = { items: Array.from({ length: 20_000 }, (_, id) => ({ id })) };
+  input.self = input;
+  const start = performance.now();
+  zoroval.turn({ input }, () => {});
+  assert.ok(performance.now() - start < 500);
+  assert.match((await sent(gateway)).turn["zoroval.input"], /"self":"\[Circular\]"/);
+});
+
+for (const [name, redact] of [["basic", "basic"], ["a function", (v) => JSON.parse(JSON.stringify(v).replaceAll(MAIL, "[EMAIL]"))]]) {
+  test(`redact ${name} covers error messages, stop sequences and metadata`, async () => {
+    const gateway = await setup({ redact });
+    const failed = { id: "r", model: "m", status: "failed", error: { code: "x", message: `bad ${MAIL}` }, output: [] };
+    const client = zoroval.wrapOpenAI({ responses: { create: async () => failed }, chat: { completions: { create: async () => { throw new Error(`no ${MAIL}`); } } } });
+    await zoroval.turn({ metadata: { mail: MAIL } }, async (turn) => {
+      await client.responses.create({ model: "failed", input: "x" });
+      await client.chat.completions.create({ model: "threw", messages: [], stop: [MAIL] }).catch(() => {});
+      await post(zoroval.wrapFetch(async () => new Response(JSON.stringify({ error: { message: MAIL } }), { status: 400 })), { model: "http", messages: [], stop: MAIL });
+      turn.setError(`failed for ${MAIL}`);
+    });
+    assert.equal(await zoroval.flush(3000), true);
+    const spans = gateway.spans();
+    assert.equal(spans.length, 4);
+    assert.ok(!JSON.stringify(spans).includes(MAIL));
+    assert.equal(spans.filter((s) => s.status?.message.includes("[EMAIL]")).length, 4);
+    assert.deepEqual(spans.find((s) => s.name === "chat http").attrs["gen_ai.request.stop_sequences"], ["[EMAIL]"]);
+    await gateway.close();
+  });
+}
