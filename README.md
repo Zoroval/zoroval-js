@@ -160,6 +160,16 @@ an existing entry in that file.
 uses (add `--json` for a machine-readable report) and `npx zoroval logout` removes what `login` wrote. None of
 them prints your key or any value from your env files.
 
+## Speed
+
+Before a request leaves, Zoroval typically adds less than 1 ms, for prompts up to 1 MB, with built-in redaction on or off. During the call it only keeps a copy of your messages. Building the trace, redaction and sending happen after the call, and `wrapFetch` hands you the `Response` as soon as `fetch` does. A streamed reply of 500 chunks takes about 1 ms more in total.
+
+- On Node.js that work runs on the event loop in short slices. The built-in redaction needs about 2 ms of processor time per 100 KB of text on a laptop.
+- On Cloudflare Workers and Vercel Edge it runs inside `flush()`, after your response, and counts as CPU time of the request.
+- Your own `redact` function runs during the call, so it can read the state of the request. Prompts are then processed during the call, and its own time is added.
+- Each model call's span carries `zoroval.sdk.overhead_us`, the time the SDK took inside that call. On Workers and Edge, where the clock stands still while code runs, it is usually 0.
+- If traces arrive faster than they can be sent, the oldest are dropped and counted in `zoroval.status()`. Your calls do not wait.
+
 ## Privacy
 
 Prompts, outputs and tool calls are sent as they are unless you turn on redaction.
@@ -187,8 +197,8 @@ It does not find names, addresses, health details, bank account or UPI IDs, land
 
 **Your own function:** `zoroval.init({ redact: fn })` passes each prompt, output and tool call through `fn`. To use both, `zoroval.init({ redact: ["basic", fn] })`: the built-in runs first and `fn` gets its output. If `fn` throws or returns `null`, that field is dropped, never sent raw.
 
-- The built-in also cleans metadata and error messages. User ids, conversation ids, tags and span names are sent as you set them.
-- Redaction runs in your process. The built-in adds about 2 ms per 100 KB of text on a laptop, and nothing when it is off.
+- Redaction, built-in or your own function, also covers metadata, error messages and stop sequences. Your function gets a string for each error message and stop sequence. User ids, conversation ids, tags and span names are sent as you set them.
+- Redaction runs in your process. See [Speed](#speed).
 
 ## Options
 

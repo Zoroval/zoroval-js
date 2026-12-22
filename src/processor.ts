@@ -23,6 +23,7 @@
 
 import type { Config } from "./config.js";
 import { tracesUrl } from "./config.js";
+import { finishContent } from "./deferred.js";
 import { RUNTIME, nowMs } from "./runtime.js";
 import { estimateSize } from "./span.js";
 import type { Span } from "./span.js";
@@ -300,7 +301,7 @@ export class Processor {
       if (!batch) {
         // only held spans are left: a flush or shutdown waits out the grace, the background timer comes back by itself
         if (this.queue.length && (this.flushes.length || this.stopping)) {
-          await sleep(Math.max(this.heldUntil - nowMs(), 5), this.transport.signal);
+          await sleep(POLL_MS, this.transport.signal);
           continue;
         }
         return;
@@ -321,6 +322,19 @@ export class Processor {
       addCount("spansFailed", size);
     }
     this.completed += size - putBack;
+  }
+
+  /** Build, redact and serialize the content of a batch, once per span. False: out of time. */
+  private async finishBatch(batch: Batch, deadline: number): Promise<boolean> {
+    const items = batch.items;
+    let at = 0;
+    while (at < items.length && nowMs() < deadline - 50) {
+      if (!(await finishContent(items[at]!.span))) items.splice(at, 1);
+      else at += 1;
+    }
+    for (const item of items) item.size = estimateSize(item.span);
+    batch.size = items.reduce((sum, item) => sum + item.size, 0);
+    return at === items.length;
   }
 
   private shrink(size: number): void {
@@ -344,11 +358,13 @@ export class Processor {
 
   /** Send one batch. Returns how many of its spans went back to the queue. */
   private async exportBatch(batch: Batch, hardDeadline: number, signal: AbortSignal): Promise<number> {
-    const count = batch.items.length;
     if (!this.cfg.apiKey || this.transport.fatalReason) {
-      addCount("spansFailed", count);
+      addCount("spansFailed", batch.items.length);
       return 0;
     }
+    if (!(await this.finishBatch(batch, hardDeadline))) return this.putBack(batch);
+    const count = batch.items.length;
+    if (!count) return 0;
     const raw = this.transport.encodeSpans(batch.items.map((item) => item.span));
     const body = await this.transport.compress(raw);
     if (body.bytes.length > this.cfg.maxRequestBytes - WIRE_MARGIN) {
@@ -480,7 +496,7 @@ export class Processor {
         }
         // Only spans still held for a moment are left (a tool run waiting for its tool call): wait them out.
         if (this.heldUntil) {
-          await sleep(Math.max(this.heldUntil - nowMs(), 5), signal);
+          await sleep(POLL_MS, signal);
           continue;
         }
         return true; // everything queued before this flush is sent, or is in another flush's hands

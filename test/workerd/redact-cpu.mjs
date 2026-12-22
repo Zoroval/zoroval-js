@@ -33,13 +33,14 @@ async function timings(redact, size, runs) {
   try {
     const one = async () => {
       const began = performance.now();
-      const r = await mf.dispatchFetch(`http://worker.test/?size=${size}`);
+      const r = await mf.dispatchFetch(`http://worker.test/?size=${size}&flush=1`); // redaction runs in flush()
       await r.text();
       return performance.now() - began;
     };
     if (redact === "basic") {
+      const before = gateway.requests.length;
       await (await mf.dispatchFetch(`http://worker.test/?size=${size}&flush=1`)).text();
-      const sent = JSON.stringify(gateway.requests.map((r) => r.raw));
+      const sent = JSON.stringify(gateway.requests.slice(before).map((r) => r.raw)); // earlier runs had redaction off
       assert.ok(sent.includes("[EMAIL]") && sent.includes("[CARD]") && sent.includes("[PHONE]"), "labels sent");
       assert.ok(!sent.includes("priya.sharma@example.com") && !sent.includes("4111 1111") && !sent.includes("98765 43210"), "raw values sent");
       assert.ok(sent.includes("403-5926381-7740324"), "order id kept");

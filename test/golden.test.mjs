@@ -52,6 +52,7 @@ function compare(name, ts, py, skip = new Set()) {
   const keys = new Set([...Object.keys(py.attributes), ...Object.keys(ts.attrs)]);
   for (const key of [...keys].sort()) {
     if (skip.has(key)) continue;
+    if (key === "zoroval.sdk.overhead_us") { assert.ok(Number.isInteger(ts.attrs[key]), `${name}: ${key}`); continue; } // a time; newer than the recorded Python spans
     const expected = py.attributes[key];
     const actual = ts.attrs[key];
     if (VOLATILE.has(key)) { assert.equal(typeof actual, typeof expected, `${name}: ${key}`); continue; }

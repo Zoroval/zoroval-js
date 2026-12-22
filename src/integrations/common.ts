@@ -21,10 +21,13 @@
  */
 
 import {
-  REDACTED, addTruncated, contentAllowed, recordError, registerToolCalls, setContent, startGeneration,
+  PENDING, contentAllowed, contentField, recordError, registerToolCalls, scrubText, setContent, setField, startGeneration,
 } from "../context.js";
 import type { GenerationHandle } from "../context.js";
+import type { Config } from "../config.js";
+import { Deferred, deferrable } from "../deferred.js";
 import { applyRedact, dumps, fit } from "../json.js";
+import type { Captured } from "../json.js";
 import { nowMs } from "../runtime.js";
 import { getState } from "../state.js";
 import type { AttrValue } from "../span.js";
@@ -65,17 +68,58 @@ export interface FinishFields {
   error?: unknown;
 }
 
+/** Stop sequences are the app's text: they go through `redact` too. */
+function clean<T extends Record<string, AttrValue | null>>(request: T, cfg?: Config): T {
+  const stop = request["gen_ai.request.stop_sequences"];
+  return Array.isArray(stop) ? { ...request, "gen_ai.request.stop_sequences": stop.map((text) => scrubText(text, cfg)) } : request;
+}
+
+type ToolCall = { id?: unknown; name?: unknown; arguments?: unknown };
+
+/** Arguments are content: they go through `redact` like every other field, and are dropped when it throws. */
+function toolCallsField(calls: unknown, cfg: Config): Captured {
+  let redacted = false;
+  const listed = (calls as ToolCall[]).map((c) => {
+    const call: ToolCall = { id: c.id ?? null, name: c.name ?? null };
+    if (given(c.arguments)) {
+      const [args, changed, ok] = applyRedact(cfg.redact, c.arguments);
+      redacted = redacted || changed;
+      if (ok) call.arguments = args;
+    }
+    return call;
+  });
+  const [text, cut] = fit(dumps(listed), cfg.maxContentBytes);
+  return { text, redacted, truncatedBytes: cut };
+}
+
+/** What a request says about its call. Content is [attribute, raw value, how to build what is recorded]. */
+export interface CallRequest {
+  model: unknown;
+  attributes: Record<string, AttrValue>;
+  content: [key: string, value: Json, build?: (value: Json) => unknown][];
+}
+
+/** Open the span for a request that has been read. */
+export function openCall(provider: string, request: CallRequest): Generation {
+  const gen = new Generation(provider, request.model, request.attributes);
+  for (const [key, value, build] of request.content) gen.content(key, value, build);
+  return gen;
+}
+
 /** One LLM call as a GenAI semconv CLIENT span. */
 export class Generation {
   private handle: GenerationHandle | null = null;
   private started = nowMs();
   private firstChunk: number | null = null;
   private done = false;
+  private callsKnown = (): void => {};
+  private own = 0; // our own time inside the call, in ms: it runs from working() to idle()
+  private since: number | null = nowMs();
 
   constructor(provider: string, model: unknown, request: Record<string, AttrValue | null>, operation = "chat") {
     const modelName = given(model) ? String(model) : "";
     const attrs: Record<string, AttrValue> = {};
-    for (const [key, value] of Object.entries(request)) if (value !== null && value !== undefined) attrs[key] = value;
+    for (const [key, value] of Object.entries(clean(request))) if (value !== null && value !== undefined) attrs[key] = value;
     this.handle = startGeneration(
       `${operation} ${modelName}`.trim(),
       { "gen_ai.operation.name": operation, "gen_ai.provider.name": provider, "gen_ai.request.model": modelName },
@@ -87,13 +131,50 @@ export class Generation {
     return this.handle !== null;
   }
 
-  /** Run the provider call with this span current. */
-  run<T>(fn: () => T): T {
-    return this.handle ? this.handle.run(fn) : fn();
+  /** Our code runs from now, or from `since`, until idle(). */
+  working(since?: number): void {
+    this.since = since ?? this.since ?? nowMs();
   }
 
-  content(key: string, value: unknown): void {
-    if (this.handle && given(value)) setContent(this.handle.obs, key, value);
+  /** The provider's or the app's code runs from now on. */
+  idle(): void {
+    if (this.since !== null) this.own += nowMs() - this.since;
+    this.since = null;
+  }
+
+  /** Run the provider call with this span current. */
+  run<T>(fn: () => T): T {
+    this.idle();
+    try {
+      return this.handle ? this.handle.run(fn) : fn();
+    } finally {
+      this.working();
+    }
+  }
+
+  content(key: string, value: unknown, build?: (value: Json) => unknown): void {
+    if (this.handle && given(value)) setContent(this.handle.obs, key, value, build);
+  }
+
+  /**
+   * Leave reading the request until the span is sent. `read` returns null when it was not a model call:
+   * the span is then dropped. `size` is the size of the unread request.
+   */
+  describeLater(size: number, read: () => CallRequest | null): void {
+    const span = this.handle?.span;
+    const cfg = getState()?.cfg;
+    if (!span || !cfg || !deferrable(cfg)) return;
+    const work = (span.deferred ??= new Deferred(cfg));
+    work.size += size;
+    work.prepare = () => {
+      const request = read();
+      if (!request) return false;
+      const model = given(request.model) ? String(request.model) : "";
+      span.name = `${span.name} ${model}`.trim();
+      Object.assign(span.attributes, clean(request.attributes, cfg), { "gen_ai.request.model": model });
+      for (const [key, value, build] of request.content) if (given(value)) work.set(key, [value, 0], contentField(build));
+      return true;
+    };
   }
 
   set(key: string, value: AttrValue | null): void {
@@ -101,11 +182,20 @@ export class Generation {
   }
 
   setError(message: string): void {
-    this.handle?.span.setError(message.slice(0, 32768));
+    this.handle?.span.setError(scrubText(message.slice(0, 32768)));
   }
 
   markFirstChunk(): void {
     if (this.firstChunk === null) this.firstChunk = nowMs();
+  }
+
+  /**
+   * The app has the reply, or its stream, before the tool calls in it are known: tool runs wait for finish().
+   * `anyTurn`: also those of later turns in the conversation, for a reply that is read in the background.
+   */
+  expectCalls(anyTurn: boolean): void {
+    const obs = this.handle?.obs;
+    if (obs) this.callsKnown = PENDING.expect({ traceId: obs.traceId, conversation: anyTurn ? obs.conversationId : null });
   }
 
   finish(fields: FinishFields = {}): void {
@@ -125,30 +215,18 @@ export class Generation {
       if (fields.outputMessages?.length) setContent(handle.obs, "gen_ai.output.messages", fields.outputMessages);
       const calls = fields.toolCalls ?? [];
       if (calls.length) {
-        // Arguments are content: they go through `redact` like every other content field, and are
-        // dropped when it throws.
-        const withArgs = contentAllowed(handle.obs);
-        const cfg = getState()?.cfg;
-        let redacted = false;
-        const listed = calls.map((c) => {
-          const call: Record<string, unknown> = { id: c.id ?? null, name: c.name ?? null };
-          if (withArgs && given(c.arguments)) {
-            const [args, changed, ok] = applyRedact(cfg?.redact ?? null, c.arguments);
-            redacted = redacted || changed;
-            if (ok) call.arguments = args;
-          }
-          return call;
-        });
-        if (redacted) span.setAttribute(REDACTED, true);
-        const [text, cut] = fit(dumps(listed), cfg?.maxContentBytes ?? 1 << 20);
-        span.setAttribute("zoroval.tool_calls", text);
-        if (cut) addTruncated(span, cut);
+        const listed = contentAllowed(handle.obs) ? calls : calls.map(({ id, name }) => ({ id, name }));
+        setField(span, "zoroval.tool_calls", listed, toolCallsField);
+        // Now, not later: the app may run the tool as soon as it has the reply.
         registerToolCalls(handle.obs, calls.map((c) => ({ id: c.id as string, name: c.name as string, arguments: c.arguments })));
       }
       if (given(fields.error) && !cancelled(fields.error)) recordError(span, fields.error);
     } catch (error) {
       internalError("generation.finish", error);
     } finally {
+      safe("tool_calls.known", this.callsKnown);
+      this.idle();
+      span.setAttribute("zoroval.sdk.overhead_us", Math.min(Math.round(this.own * 1000), 60_000_000));
       handle.end();
     }
   }
@@ -173,6 +251,7 @@ export function watchIterator(
   const end = (error?: unknown) => {
     if (ended || !watching()) return;
     ended = true;
+    gen.working();
     safe("stream.finish", () => finish(error));
   };
   const watcher = {
@@ -187,8 +266,10 @@ export function watchIterator(
       }
       if (result.done) end();
       else {
+        gen.working();
         gen.markFirstChunk();
         safe("stream.observe", () => observe(result.value));
+        gen.idle();
       }
       return result;
     },
@@ -279,18 +360,25 @@ function observeCall(call: Json, gen: Generation, mapper: CallMapper, where: str
   const onValue = (value: Json) => {
     if (seen) return;
     seen = true;
+    gen.working();
     try {
       if (value === null) gen.finish(); // raw response: the app reads the bytes itself
-      else if (isStream(value)) watchStream(value, gen, mapper.stream(gen));
+      else if (isStream(value)) {
+        gen.expectCalls(false);
+        watchStream(value, gen, mapper.stream(gen));
+      }
       else mapper.finish(gen, value);
     } catch (error) {
       internalError(`${where}.finish`, error);
       gen.finish();
+    } finally {
+      gen.idle();
     }
   };
   const onError = (error: unknown) => {
     if (seen) return;
     seen = true;
+    gen.working();
     gen.fail(error);
   };
   const hook = (promise: Json): void => {
@@ -333,9 +421,11 @@ export function wrapMethod(owner: Json, method: string, mapper: CallMapper, wher
   if (typeof original !== "function" || (original as Json)[WRAPPED]) return;
   const wrapper: Fn = function (this: unknown, ...args) {
     if (!getState()) return original.apply(this, args);
+    const begun = nowMs();
     let gen: Generation | undefined;
     try {
       gen = mapper.start(args[0]);
+      gen.working(begun);
     } catch (error) {
       internalError(`${where}.start`, error);
     }
@@ -348,6 +438,7 @@ export function wrapMethod(owner: Json, method: string, mapper: CallMapper, wher
       throw error;
     }
     safe(`${where}.observe`, () => observeCall(call, gen!, mapper, where));
+    gen.idle();
     return call;
   };
   (wrapper as Json)[WRAPPED] = true;

@@ -20,12 +20,13 @@
  */
 
 import { currentConversationId, noteResponseChain } from "../context.js";
+import { deferrable, withoutMedia } from "../deferred.js";
 import { toPlain } from "../json.js";
 import { getState, tracingOff } from "../state.js";
 import type { AttrValue } from "../span.js";
 import { internalError } from "../util.js";
-import { Generation, get, given, hostOf, mediaPart, stripInlineMedia, textPart, wrapMethod } from "./common.js";
-import type { CallMapper, Json, StreamState } from "./common.js";
+import { Generation, get, given, hostOf, mediaPart, openCall, stripInlineMedia, textPart, wrapMethod } from "./common.js";
+import type { CallMapper, CallRequest, Json, StreamState } from "./common.js";
 
 const REQUEST_PARAMS: Record<string, string> = {
   temperature: "gen_ai.request.temperature",
@@ -158,14 +159,15 @@ function usageOf(usage: Json, input: string, output: string, inputDetails: strin
 const chatUsage = (usage: Json) => usageOf(usage, "prompt_tokens", "completion_tokens", "prompt_tokens_details", "completion_tokens_details");
 const responsesUsage = (usage: Json) => usageOf(usage, "input_tokens", "output_tokens", "input_tokens_details", "output_tokens_details");
 
-function chatStart(endpoint: Endpoint, body: Json): Generation {
-  const gen = new Generation(endpoint.provider, get(body, "model"), requestAttributes(endpoint, body));
-  if (gen.active) {
-    gen.content("gen_ai.input.messages", chatInputMessages(get(body, "messages")));
-    const tools = get(body, "tools");
-    if (tools) gen.content("gen_ai.tool.definitions", toPlain(tools));
-  }
-  return gen;
+function chatRequest(endpoint: Endpoint, body: Json): CallRequest {
+  return {
+    model: get(body, "model"),
+    attributes: requestAttributes(endpoint, body),
+    content: [
+      ["gen_ai.input.messages", get(body, "messages", []), chatInputMessages],
+      ["gen_ai.tool.definitions", get(body, "tools") || null, toPlain],
+    ],
+  };
 }
 
 function chatFinish(gen: Generation, result: Json): void {
@@ -335,25 +337,22 @@ function responsesOutput(response: Json): [Json[], Json[]] {
   return [messages, calls];
 }
 
-function responsesStart(endpoint: Endpoint, body: Json): Generation {
+function responsesRequest(endpoint: Endpoint, body: Json, inConversation: boolean): CallRequest {
   const attrs = requestAttributes(endpoint, body);
   const previous = get(body, "previous_response_id");
-  if (previous) {
-    attrs["gen_ai.openai.previous_response_id"] = String(previous);
-    noteResponseChain();
-  }
+  if (previous) attrs["gen_ai.openai.previous_response_id"] = String(previous);
   const conv = get(body, "conversation");
   const convId = typeof conv === "string" ? conv : get(conv, "id");
-  if (convId && currentConversationId() === null) attrs["gen_ai.conversation.id"] = String(convId); // OpenAI Conversations API id: an inherited id
-  const gen = new Generation(endpoint.provider, get(body, "model"), attrs);
-  if (gen.active) {
-    const instructions = get(body, "instructions");
-    if (instructions) gen.content("gen_ai.system_instructions", [textPart(instructions)]);
-    gen.content("gen_ai.input.messages", responsesInputMessages(get(body, "input")));
-    const tools = get(body, "tools");
-    if (tools) gen.content("gen_ai.tool.definitions", toPlain(tools));
-  }
-  return gen;
+  if (convId && !inConversation) attrs["gen_ai.conversation.id"] = String(convId); // OpenAI Conversations API id: an inherited id
+  return {
+    model: get(body, "model"),
+    attributes: attrs,
+    content: [
+      ["gen_ai.system_instructions", get(body, "instructions") || null, (text) => [textPart(text)]],
+      ["gen_ai.input.messages", get(body, "input", []), responsesInputMessages],
+      ["gen_ai.tool.definitions", get(body, "tools") || null, toPlain],
+    ],
+  };
 }
 
 /** The finish reason goes on the last message (an empty assistant message when there is none). */
@@ -410,7 +409,39 @@ function responsesStream(gen: Generation): StreamState {
 
 /** Open the span for one request body. Returns the generation (check `.active`). */
 export function startCall(endpoint: Endpoint, body: Json): Generation {
-  return endpoint.api === "chat" ? chatStart(endpoint, body) : responsesStart(endpoint, body);
+  if (endpoint.api === "responses" && get(body, "previous_response_id")) noteResponseChain();
+  return openCall(endpoint.provider, readRequest(endpoint, body, currentConversationId() !== null));
+}
+
+function readRequest(endpoint: Endpoint, body: Json, inConversation: boolean): CallRequest {
+  return endpoint.api === "chat" ? chatRequest(endpoint, body) : responsesRequest(endpoint, body, inConversation);
+}
+
+/** Open the span for a request body in JSON text. Null, or a span that is never sent, when it holds no JSON object. */
+export function startCallFromText(endpoint: Endpoint, text: string): Generation | null {
+  const parse = (): Json => {
+    try {
+      const body = JSON.parse(text);
+      return typeof body === "object" ? body : null;
+    } catch {
+      return null;
+    }
+  };
+  const cfg = getState()?.cfg;
+  // Parsing a large body takes milliseconds, so it waits until the span is sent. Two things are needed
+  // now: a response chain, which groups the turn, and what the app's own redact function is given.
+  if (!cfg || !deferrable(cfg) || text.includes('"previous_response_id"')) {
+    const body = parse();
+    return body && startCall(endpoint, body);
+  }
+  text = withoutMedia(text);
+  const inConversation = currentConversationId() !== null;
+  const gen = new Generation(endpoint.provider, null, {});
+  gen.describeLater(text.length, () => {
+    const body = parse();
+    return body && readRequest(endpoint, body, inConversation);
+  });
+  return gen;
 }
 
 /** Finish a span from a complete (non-streamed) response object. */

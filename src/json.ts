@@ -95,6 +95,7 @@ function shrink(value: unknown, maxChars: number): unknown {
 
 /** Cut a JSON text to at most `limit` UTF-8 bytes, keeping it valid JSON. Returns [text, bytesCut]. */
 export function fit(text: string, limit: number): [string, number] {
+  if (text.length * 3 <= limit) return [text, 0]; // at most 3 bytes per code unit
   const size = utf8Len(text);
   if (size <= limit) return [text, 0];
   let value: unknown;
@@ -153,6 +154,29 @@ export function capture(
   if (!ok) return { text: null, redacted: true, truncatedBytes: 0 };
   const [text, cut] = fit(dumps(next), options.limit);
   return { text, redacted, truncatedBytes: cut };
+}
+
+/**
+ * `capture()` for a list, one item at a time with a pause when `breathe` asks for one. Only without the
+ * app's own redact function, which must see the whole value.
+ */
+export async function captureInSlices(
+  value: unknown,
+  options: { redact: Redact; limit: number },
+  breathe: () => Promise<void> | undefined,
+): Promise<Captured> {
+  if (!Array.isArray(value)) return capture(value, options);
+  const texts: string[] = [];
+  let redacted = false;
+  for (const item of value) {
+    const one = capture(item, { ...options, limit: Infinity });
+    if (one.text === null && one.redacted) return one; // the redact hook failed: the whole field is dropped
+    redacted ||= one.redacted;
+    texts.push(one.text ?? "null");
+    await breathe();
+  }
+  const [text, truncatedBytes] = fit(`[${texts}]`, options.limit);
+  return { text, redacted, truncatedBytes };
 }
 
 /** Media is not captured in v1: base64 data URLs become a short placeholder. */
