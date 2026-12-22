@@ -5,8 +5,8 @@
  * as the keyword arguments Python sees, the response as the result object.
  *
  * New in the TypeScript SDK (Python has no equivalent; it patches `httpx`):
- * - The request body is parsed without consuming it: a string or bytes body is read as is, a
- *   `Request` body from a `clone()`.
+ * - The request body is read without consuming it: a string or bytes body as is, a `Request` body from
+ *   a `clone()`. It is parsed when the span is sent, not before the request.
  * - A response is read from `response.clone()` (a `tee()` of the body), so the app's body is never
  *   slowed or consumed, and the original `Response` is returned. The app cancelling its own half of
  *   a stream does not stop our half: it reads on until the provider ends the stream.
@@ -17,12 +17,11 @@
  * - If a generation span is already open (`wrapOpenAI` over the same call), no second span is made.
  */
 
-import { toPlain } from "../json.js";
 import { getState, tracingOff } from "../state.js";
 import { FETCH_INNER, internalError, untracedFetch } from "../util.js";
 import { Generation, get } from "./common.js";
 import type { Json } from "./common.js";
-import { finishResult, providerOfHost, startCall, streamState } from "./openai.js";
+import { finishResult, providerOfHost, startCallFromText, streamState } from "./openai.js";
 import type { Api, Endpoint } from "./openai.js";
 
 export interface WrapFetchOptions {
@@ -78,7 +77,7 @@ function methodOf(input: unknown, init: RequestInit | undefined): string {
   return String(init?.method ?? (input as { method?: unknown } | null)?.method ?? "GET").toUpperCase();
 }
 
-async function readBody(input: unknown, init: RequestInit | undefined): Promise<Json | undefined> {
+async function readBody(input: unknown, init: RequestInit | undefined): Promise<string | undefined> {
   const body = init?.body as unknown;
   let text: string | undefined;
   if (typeof body === "string") text = body;
@@ -87,9 +86,7 @@ async function readBody(input: unknown, init: RequestInit | undefined): Promise<
   else if ((body === undefined || body === null) && typeof Request !== "undefined" && input instanceof Request) {
     text = await input.clone().text();
   }
-  if (text === undefined) return undefined;
-  const parsed = JSON.parse(text);
-  return parsed !== null && typeof parsed === "object" ? parsed : undefined;
+  return text;
 }
 
 /** Read server-sent events from a body, calling `onEvent` with each JSON payload. */
@@ -133,14 +130,11 @@ function errorClass(status: number): string {
 // No stack: it would only show the SDK's own frames.
 const apiError = (name: string, message: string): Error => Object.assign(new Error(message), { name, stack: "" });
 
-/**
- * Read our copy of the response. Returns a promise that settles when the span is finished, and
- * whether the body is a stream: a stream is read in the background, anything else the caller waits for.
- */
-function observeResponse(response: Response, gen: Generation, api: Api, signal?: AbortSignal | null): { stream: boolean; done: Promise<void> } {
+/** Read our copy of the response and finish the span. Never rejects; throws only when the body cannot be copied. */
+function observeResponse(response: Response, gen: Generation, api: Api, signal?: AbortSignal | null): Promise<void> {
   const copy = response.clone();
   const stream = response.ok && (response.headers.get("content-type") ?? "").includes("text/event-stream") && Boolean(copy.body);
-  const done = (async () => {
+  return (async () => {
     try {
       if (!response.ok) {
         let message = "";
@@ -179,7 +173,6 @@ function observeResponse(response: Response, gen: Generation, api: Api, signal?:
       gen.finish();
     }
   })();
-  return { stream, done };
 }
 
 /**
@@ -211,7 +204,7 @@ async function traced(base: FetchFn, hit: Match, input: RequestInfo | URL, init:
   let gen: Generation | undefined;
   try {
     const body = await readBody(input, init);
-    if (body !== undefined) gen = startCall(hit.endpoint, toPlain(body));
+    if (body !== undefined) gen = startCallFromText(hit.endpoint, body) ?? undefined;
   } catch {
     /* an unreadable body is not traced */
   }
@@ -224,11 +217,10 @@ async function traced(base: FetchFn, hit: Match, input: RequestInfo | URL, init:
     throw error;
   }
   try {
-    // A complete body is read before the response is handed back: the app waits for it anyway, and
-    // the tool calls it holds are then known when the app's own code runs. A stream is read as it flows.
+    // Our copy is read in the background; the app has its response at once. The open generation keeps
+    // flush() waiting for it. A tool that runs before its call is known here is linked when it is.
     const signal = init?.signal ?? (typeof Request !== "undefined" && input instanceof Request ? input.signal : undefined);
-    const seen = observeResponse(response, gen, hit.api, signal);
-    if (!seen.stream) await seen.done;
+    void observeResponse(response, gen, hit.api, signal);
   } catch (error) {
     internalError("fetch.clone", error);
     gen.finish();

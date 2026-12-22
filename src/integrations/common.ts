@@ -21,10 +21,13 @@
  */
 
 import {
-  REDACTED, addTruncated, contentAllowed, recordError, registerToolCalls, setContent, startGeneration,
+  contentAllowed, contentField, recordError, registerToolCalls, setContent, setField, startGeneration,
 } from "../context.js";
 import type { GenerationHandle } from "../context.js";
+import type { Config } from "../config.js";
+import { Deferred, deferral } from "../deferred.js";
 import { applyRedact, dumps, fit } from "../json.js";
+import type { Captured } from "../json.js";
 import { nowMs } from "../runtime.js";
 import { getState } from "../state.js";
 import type { AttrValue } from "../span.js";
@@ -65,6 +68,38 @@ export interface FinishFields {
   error?: unknown;
 }
 
+type ToolCall = { id?: unknown; name?: unknown; arguments?: unknown };
+
+/** Arguments are content: they go through `redact` like every other field, and are dropped when it throws. */
+function toolCallsField(calls: unknown, cfg: Config): Captured {
+  let redacted = false;
+  const listed = (calls as ToolCall[]).map((c) => {
+    const call: ToolCall = { id: c.id ?? null, name: c.name ?? null };
+    if (given(c.arguments)) {
+      const [args, changed, ok] = applyRedact(cfg.redact, c.arguments);
+      redacted = redacted || changed;
+      if (ok) call.arguments = args;
+    }
+    return call;
+  });
+  const [text, cut] = fit(dumps(listed), cfg.maxContentBytes);
+  return { text, redacted, truncatedBytes: cut };
+}
+
+/** What a request says about its call. Content is [attribute, raw value, how to build what is recorded]. */
+export interface CallRequest {
+  model: unknown;
+  attributes: Record<string, AttrValue>;
+  content: [key: string, value: Json, build?: (value: Json) => unknown][];
+}
+
+/** Open the span for a request that has been read. */
+export function openCall(provider: string, request: CallRequest): Generation {
+  const gen = new Generation(provider, request.model, request.attributes);
+  for (const [key, value, build] of request.content) gen.content(key, value, build);
+  return gen;
+}
+
 /** One LLM call as a GenAI semconv CLIENT span. */
 export class Generation {
   private handle: GenerationHandle | null = null;
@@ -92,8 +127,30 @@ export class Generation {
     return this.handle ? this.handle.run(fn) : fn();
   }
 
-  content(key: string, value: unknown): void {
-    if (this.handle && given(value)) setContent(this.handle.obs, key, value);
+  content(key: string, value: unknown, build?: (value: Json) => unknown): void {
+    if (this.handle && given(value)) setContent(this.handle.obs, key, value, build);
+  }
+
+  /**
+   * Leave reading the request until the span is sent. `read` returns null when it was not a model call:
+   * the span is then dropped. `size` is the size of the unread request.
+   */
+  describeLater(size: number, read: () => CallRequest | null): void {
+    const span = this.handle?.span;
+    const cfg = getState()?.cfg;
+    const run = cfg && deferral(cfg);
+    if (!span || !run) return;
+    const work = (span.deferred ??= new Deferred(cfg));
+    work.size += size;
+    work.prepare = () => {
+      const request = read();
+      if (!request) return false;
+      const model = given(request.model) ? String(request.model) : "";
+      span.name = `${span.name} ${model}`.trim();
+      Object.assign(span.attributes, request.attributes, { "gen_ai.request.model": model });
+      for (const [key, value, build] of request.content) if (given(value)) work.set(key, [value, 0], contentField(build), run);
+      return true;
+    };
   }
 
   set(key: string, value: AttrValue | null): void {
@@ -125,24 +182,9 @@ export class Generation {
       if (fields.outputMessages?.length) setContent(handle.obs, "gen_ai.output.messages", fields.outputMessages);
       const calls = fields.toolCalls ?? [];
       if (calls.length) {
-        // Arguments are content: they go through `redact` like every other content field, and are
-        // dropped when it throws.
-        const withArgs = contentAllowed(handle.obs);
-        const cfg = getState()?.cfg;
-        let redacted = false;
-        const listed = calls.map((c) => {
-          const call: Record<string, unknown> = { id: c.id ?? null, name: c.name ?? null };
-          if (withArgs && given(c.arguments)) {
-            const [args, changed, ok] = applyRedact(cfg?.redact ?? null, c.arguments);
-            redacted = redacted || changed;
-            if (ok) call.arguments = args;
-          }
-          return call;
-        });
-        if (redacted) span.setAttribute(REDACTED, true);
-        const [text, cut] = fit(dumps(listed), cfg?.maxContentBytes ?? 1 << 20);
-        span.setAttribute("zoroval.tool_calls", text);
-        if (cut) addTruncated(span, cut);
+        const listed = contentAllowed(handle.obs) ? calls : calls.map(({ id, name }) => ({ id, name }));
+        setField(span, "zoroval.tool_calls", listed, toolCallsField);
+        // Now, not later: the app may run the tool as soon as it has the reply.
         registerToolCalls(handle.obs, calls.map((c) => ({ id: c.id as string, name: c.name as string, arguments: c.arguments })));
       }
       if (given(fields.error) && !cancelled(fields.error)) recordError(span, fields.error);

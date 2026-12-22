@@ -15,6 +15,7 @@
  * double) and a list of strings.
  */
 
+import type { Deferred } from "./deferred.js";
 import { randomHexId } from "./util.js";
 
 export type AttrValue = string | number | boolean | string[];
@@ -84,7 +85,7 @@ export class Span {
   readonly traceId: string;
   readonly spanId: string;
   readonly parentSpanId: string | null;
-  readonly name: string;
+  name: string;
   readonly kind: number;
   readonly start: Time;
   finish: Time;
@@ -94,6 +95,8 @@ export class Span {
   status: { code: number; message: string } | null = null;
   /** Not exported before this time (`nowMs()` scale): a tool run waiting for its streamed tool call to be registered. */
   holdUntil = 0;
+  /** Content still to be processed; done before the span is sent. */
+  deferred: Deferred | null = null;
 
   constructor(name: string, kind: number, parent: Span | null, attributes: Record<string, AttrValue>) {
     this.name = name;
@@ -131,7 +134,7 @@ export class Span {
 
 /** A rough size in bytes, used for the queue and batch caps (not the exact wire size). */
 export function estimateSize(span: Span): number {
-  let size = 160 + span.name.length;
+  let size = 160 + span.name.length + (span.deferred?.size ?? 0);
   for (const [key, value] of Object.entries(span.attributes)) {
     size += key.length + 8;
     if (typeof value === "string") size += value.length;

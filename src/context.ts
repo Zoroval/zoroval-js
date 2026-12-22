@@ -23,7 +23,11 @@
  * "Error" (openai's `RateLimitError`), the way Python records `__qualname__`.
  */
 
-import { capture as captureValue, dumps, fit, toPlain } from "./json.js";
+import { Deferred, deferral, mergeCaptured, snapshot } from "./deferred.js";
+import type { FieldCapture } from "./deferred.js";
+import { capture as captureValue, captureInSlices, dumps, fit, toPlain } from "./json.js";
+import type { Captured } from "./json.js";
+import type { Config } from "./config.js";
 import type { Processor } from "./processor.js";
 import { redactText, redactValue } from "./redact.js";
 import { RUNTIME, nowMs } from "./runtime.js";
@@ -49,8 +53,6 @@ export const INPUT = "zoroval.input";
 export const OUTPUT = "zoroval.output";
 export const GROUPING = "zoroval.grouping";
 export const TEST = "zoroval.test";
-export const REDACTED = "zoroval.redacted";
-export const TRUNCATED = "zoroval.truncated_bytes";
 
 // Conversation ids other tools put on a parent span (design 6.5 "inherited").
 const INHERITED_CONVERSATION_KEYS = [
@@ -180,22 +182,39 @@ export function contentAllowed(obs: Observation): boolean {
   return true;
 }
 
-/** Capture `value` into span attribute `key`, with redact and size cap flags. */
-export function setContent(obs: Observation, key: string, value: unknown, limit?: number): void {
-  const state = getState();
-  if (!state || !obs.span || value === null || value === undefined || !contentAllowed(obs)) return;
-  const captured = captureValue(value, {
-    redact: state.cfg.redact,
-    limit: limit ?? state.cfg.maxContentBytes,
-  });
-  if (captured.text !== null) obs.span.setAttribute(key, captured.text);
-  if (captured.redacted) obs.span.setAttribute(REDACTED, true);
-  if (captured.truncatedBytes) addTruncated(obs.span, captured.truncatedBytes);
+type Build = (value: any) => unknown; // eslint-disable-line @typescript-eslint/no-explicit-any -- provider payloads
+
+/** Redact, serialize and cut `build(value)`. The app's own redact function gets the whole value, in one go. */
+export const contentField = (build: Build = (value) => value): FieldCapture => (value, cfg, breathe) => {
+  const options = { redact: cfg.redact, limit: cfg.maxContentBytes };
+  return breathe && !cfg.redactMode?.includes("function") ? captureInSlices(build(value), options, breathe) : captureValue(build(value), options);
+};
+
+/** Capture `value` (or `build(value)`) into span attribute `key`, with redact and size cap flags. */
+export function setContent(obs: Observation, key: string, value: unknown, build?: Build): void {
+  if (!obs.span || value === null || value === undefined || !contentAllowed(obs)) return;
+  setField(obs.span, key, value, contentField(build));
 }
 
-export function addTruncated(span: Span, count: number): void {
-  const previous = span.attributes[TRUNCATED];
-  span.setAttribute(TRUNCATED, (typeof previous === "number" ? previous : 0) + count);
+/** Copy `value` now and capture it when the span is sent; at once if it cannot be copied. */
+export function setField(span: Span, key: string, value: unknown, capture: FieldCapture): void {
+  const cfg = getState()?.cfg;
+  if (!cfg || span.ended) return;
+  span.deferred?.fields.delete(key); // set twice: the last value wins
+  const run = deferral(cfg);
+  if (run) {
+    let copied: [unknown, number] | null = null;
+    try {
+      copied = snapshot(value);
+    } catch {
+      /* a class instance, a Map, a loop: captured now */
+    }
+    if (copied) {
+      (span.deferred ??= new Deferred(cfg)).set(key, copied, capture, run);
+      return;
+    }
+  }
+  mergeCaptured(span.attributes, key, capture(value, cfg) as Captured); // no pauses asked for: never a promise
 }
 
 function builtinOn(): boolean {
@@ -213,21 +232,18 @@ function scrubText(text: string): string {
   }
 }
 
-function setMetadataAttr(span: Span, metadata: Record<string, unknown>): void {
-  if (Object.keys(metadata).length === 0) return;
-  const limit = getState()?.cfg.maxMetadataBytes ?? 16 * 1024;
-  let value: unknown = metadata;
-  if (builtinOn()) {
+function metadataField(metadata: unknown, cfg: Config): Captured {
+  let value = metadata;
+  if (cfg.redactMode?.startsWith("basic")) {
     try {
       value = redactValue(metadata);
     } catch {
       addCount("redactErrors"); // cannot scan: send nothing rather than raw values
-      return;
+      return { text: null, redacted: false, truncatedBytes: 0 };
     }
   }
-  const [text, cut] = fit(dumps(value), limit);
-  span.setAttribute(METADATA, text);
-  if (cut) addTruncated(span, cut);
+  const [text, cut] = fit(dumps(value), cfg.maxMetadataBytes);
+  return { text, redacted: false, truncatedBytes: cut };
 }
 
 function inheritedConversation(attributes: Record<string, AttrValue> | undefined): string | null {
@@ -426,7 +442,7 @@ export class Observation {
     guard("setMetadata", () => {
       if (!this.span) return;
       Object.assign(this.metadata, metadata);
-      setMetadataAttr(this.span, this.metadata);
+      if (Object.keys(this.metadata).length) setField(this.span, METADATA, this.metadata, metadataField);
     }, undefined);
   }
 

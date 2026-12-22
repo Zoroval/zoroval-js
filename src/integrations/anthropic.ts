@@ -19,8 +19,8 @@ import { toPlain } from "../json.js";
 import { tracingOff } from "../state.js";
 import type { AttrValue } from "../span.js";
 import { internalError } from "../util.js";
-import { Generation, get, given, hostOf, mediaPart, textPart, stripInlineMedia, wrapMethod } from "./common.js";
-import type { CallMapper, Json, StreamState } from "./common.js";
+import { get, given, hostOf, mediaPart, openCall, textPart, stripInlineMedia, wrapMethod } from "./common.js";
+import type { CallMapper, Generation, Json, StreamState } from "./common.js";
 
 const REQUEST_PARAMS: Record<string, string> = {
   temperature: "gen_ai.request.temperature",
@@ -102,15 +102,15 @@ function start(endpoint: Endpoint, body: Json): Generation {
   }
   const stop = get(body, "stop_sequences");
   if (Array.isArray(stop) && stop.length) attrs["gen_ai.request.stop_sequences"] = stop.map(String);
-  const gen = new Generation(endpoint.provider, get(body, "model"), attrs);
-  if (gen.active) {
-    const system = get(body, "system");
-    if (system) gen.content("gen_ai.system_instructions", blockParts(system));
-    gen.content("gen_ai.input.messages", inputMessages(get(body, "messages")));
-    const tools = get(body, "tools");
-    if (tools) gen.content("gen_ai.tool.definitions", toPlain(tools));
-  }
-  return gen;
+  return openCall(endpoint.provider, {
+    model: get(body, "model"),
+    attributes: attrs,
+    content: [
+      ["gen_ai.system_instructions", get(body, "system") || null, blockParts],
+      ["gen_ai.input.messages", get(body, "messages", []), inputMessages],
+      ["gen_ai.tool.definitions", get(body, "tools") || null, toPlain],
+    ],
+  });
 }
 
 function finish(gen: Generation, message: Json, error?: unknown): void {
