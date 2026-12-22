@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- `wrapOpenAI` records streamed chat completions with `openai` 7.80.0 and newer. That release changed how chat streams are read, and they left no span. Responses streams and calls without streaming were not affected.
+
 ## 0.2.1
 
 - OpenAI Responses: built-in tool calls (web search, file search, code interpreter, MCP and others) are recorded as tool calls with their query or arguments, in the output and in the input history. Before, only their type was kept.

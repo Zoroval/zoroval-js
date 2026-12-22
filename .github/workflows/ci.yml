@@ -46,6 +46,10 @@ jobs:
       - if: matrix.node == 22
         run: npm run test:workerd
         timeout-minutes: 5
+      # The newest openai on npm, which can be ahead of the lockfile.
+      - if: matrix.node == 22
+        run: npm run test:latest
+        timeout-minutes: 6
       # A real Next.js app (Node and Edge routes) using the packed package; installs Next, so it runs once.
       - if: matrix.node == 22
         run: npm run test:next
