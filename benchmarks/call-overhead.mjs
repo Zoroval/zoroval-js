@@ -7,6 +7,7 @@
 // - response: from the provider sending the headers to the app having the Response (fetch only; the body
 //             follows 10 ms after the headers)
 // - result:   from the provider sending the end of the body to the app having the parsed result
+// - stream:   the whole of a 500-chunk streamed reply that is all there at once
 // - stall:    with 8 calls in flight, the longest time the event loop did not run
 import { createServer } from "node:http";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
@@ -79,6 +80,24 @@ if (!isMainThread) {
     wrapAnthropic: () => [anthropic(zoroval.wrapAnthropic), anthropic((c) => c)],
   };
 
+  const chunk = { id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta: { content: "word " }, finish_reason: null }] };
+  const events = `data: ${JSON.stringify(chunk)}\n\n`.repeat(500) + "data: [DONE]\n\n";
+  const streamed = async () => new Response(events, { headers: { "content-type": "text/event-stream" } });
+  const body = { model: "m", stream: true, messages: messages(10_000) };
+  const STREAMS = {
+    wrapFetch: () => {
+      const run = (doFetch) => async () => (await doFetch(`${url}/chat/completions`, { method: "POST", body: JSON.stringify(body) })).text();
+      return { traced: run(zoroval.wrapFetch(streamed, { baseURLs: [url] })), alone: run(streamed) };
+    },
+    wrapOpenAI: () => {
+      const run = (wrap) => {
+        const client = wrap(new OpenAI({ apiKey: "sk-test", baseURL: url, fetch: streamed }));
+        return async () => { for await (const event of await client.chat.completions.create(body)) void event; };
+      };
+      return { traced: run(zoroval.wrapOpenAI), alone: run((c) => c) };
+    },
+  };
+
   for (const redact of [undefined, "basic"]) {
     zoroval.init({ apiKey: KEY, ingestUrl: `http://127.0.0.1:${port}`, ...(redact ? { redact } : {}) });
     console.log(`redact ${redact ?? "off"}: median ms added (p99 traced, p99 alone)`);
@@ -100,6 +119,17 @@ if (!isMainThread) {
         });
         console.log(`  ${name.padEnd(13)} ${label.padStart(6)}  ${cells.join("   ")}`);
       }
+      if (STREAMS[name]) {
+        const took = { traced: [], alone: [] };
+        const calls = STREAMS[name]();
+        for (let i = 0; i < 45; i++) for (const who of ["traced", "alone"]) {
+          const start = now();
+          await calls[who]();
+          if (i >= 5) took[who].push(now() - start);
+          await wait(2);
+        }
+        console.log(`  ${name.padEnd(13)} stream  ${(quantile(took.traced, 0.5) - quantile(took.alone, 0.5)).toFixed(2).padStart(6)} (${quantile(took.traced, 0.99).toFixed(1)}, ${quantile(took.alone, 0.99).toFixed(1)})`);
+      }
       const msgs = messages(1_000_000);
       const stall = async (call) => {
         let last = now(), worst = 0;
@@ -112,7 +142,8 @@ if (!isMainThread) {
       console.log(`  ${name.padEnd(13)}   1 MB  stall traced ${await stall(traced)}, alone ${await stall(alone)}`);
     }
     const status = await zoroval.shutdown(10_000);
-    console.log(`  spans sent ${status.spansExported}, not delivered ${status.spansDropped + status.spansFailed}`);
+    // Content that was not processed would make the numbers look better than they are.
+    console.log(`  spans sent ${status.spansExported}, dropped ${status.spansDropped}, failed ${status.spansFailed}, errors ${status.internalErrors + status.redactErrors}`);
   }
   await worker.terminate();
 }

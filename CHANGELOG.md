@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Model calls no longer wait for tracing work. `wrapOpenAI`, `wrapAnthropic` and `wrapFetch` copy the messages during the call; building, redacting and serializing them runs when the span is sent. Before the request leaves, the SDK now adds less than 1 ms, also for a 1 MB prompt with redaction on (it was about 20 ms).
+- Model calls no longer wait for tracing work. `wrapOpenAI`, `wrapAnthropic` and `wrapFetch` copy the messages during the call; building, redacting and serializing them runs when the span is sent. Before the request leaves, the SDK now typically adds less than 1 ms, also for a 1 MB prompt with redaction on (it was about 20 ms).
 - `wrapFetch` returns the `Response` as soon as `fetch` does. Before, a reply that was not streamed was read to its end first. Tool runs are still linked to their tool calls, and `flush()` waits for the reply.
 - `wrapFetch` parses the request body after the call, not before it.
 - With many large prompts in flight, the event loop is held for much shorter times.

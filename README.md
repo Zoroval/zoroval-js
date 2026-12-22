@@ -162,7 +162,7 @@ them prints your key or any value from your env files.
 
 ## Speed
 
-Zoroval adds less than 1 ms to a typical model call, with redaction on or off, also for a 1 MB prompt. During the call it only keeps a copy of your messages. Building the trace, redaction and sending happen after the call, and `wrapFetch` hands you the `Response` as soon as `fetch` does.
+Before a request leaves, Zoroval typically adds less than 1 ms, for prompts up to 1 MB, with redaction on or off. During the call it only keeps a copy of your messages. Building the trace, redaction and sending happen after the call, and `wrapFetch` hands you the `Response` as soon as `fetch` does. A streamed reply of 500 chunks takes about 1 ms more in total.
 
 - On Node.js that work runs on the event loop in short slices. The built-in redaction needs about 2 ms of processor time per 100 KB of text on a laptop.
 - On Cloudflare Workers and Vercel Edge it runs inside `flush()`, after your response, and counts as CPU time of the request.
