@@ -433,7 +433,7 @@ export function startCallFromText(endpoint: Endpoint, text: string): Generation 
   const cfg = getState()?.cfg;
   // Parsing a large body takes milliseconds, so it waits until the span is sent. Two things are needed
   // now: a response chain, which groups the turn, and what the app's own redact function is given.
-  if (!cfg || !deferrable(cfg) || text.includes('"previous_response_id"')) {
+  if (!cfg || !deferrable(cfg) || !cfg.captureUngrouped || text.includes('"previous_response_id"')) {
     const body = parse();
     return body && startCall(endpoint, body);
   }

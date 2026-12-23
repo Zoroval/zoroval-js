@@ -44,6 +44,7 @@ export const COUNTER_FIELDS = [
   "redactErrors", // redact hook threw; content was dropped
   "truncatedFields", // content fields cut by size caps
   "ungroupedTurns", // turn() roots with no conversation id
+  "skippedUngrouped", // generation calls skipped because captureUngrouped is false
 ] as const;
 
 export type CounterName = (typeof COUNTER_FIELDS)[number];

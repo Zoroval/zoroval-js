@@ -71,6 +71,8 @@ test("the test trace: two turns, one conversation, each with a child step, boole
     const raw = turn.rawAttrs.find((a) => a.key === "zoroval.test");
     assert.deepEqual(raw.value, { boolValue: true });
     assert.equal(turn.attrs["zoroval.input"].startsWith('"zoroval doctor test turn '), true);
+    assert.equal(turn.attrs["zoroval.output"], JSON.stringify("Your Zoroval TypeScript setup is connected. This test trace clears once live conversations arrive."));
+    assert.ok(JSON.parse(turn.attrs["zoroval.output"]).length > 0);
   }
   assert.notEqual(turns[0].traceId, turns[1].traceId);
   for (const step of steps) {
@@ -79,7 +81,8 @@ test("the test trace: two turns, one conversation, each with a child step, boole
     const parent = turns.find((t) => t.spanId === step.parentSpanId);
     assert.ok(parent, "a step hangs under a turn");
     assert.equal(parent.traceId, step.traceId);
-    assert.equal(step.attrs["zoroval.test"], undefined);
+    const stepRaw = step.rawAttrs.find((a) => a.key === "zoroval.test");
+    assert.deepEqual(stepRaw.value, { boolValue: true });
   }
   assert.match(post.raw.resourceSpans[0].scopeSpans[0].spans[0].traceId, /^[0-9a-f]{32}$/);
   await gw.close();

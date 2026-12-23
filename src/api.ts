@@ -14,7 +14,7 @@
  */
 
 export {
-  conversation, turn, trace, step, tool, setUser, setTags, setMetadata, currentObservation, Observation,
+  conversation, turn, trace, step, tool, ignore, setUser, setTags, setMetadata, currentObservation, Observation,
 } from "./context.js";
 export type { ConversationOptions, TurnOptions, StepOptions, ToolOptions } from "./context.js";
 export { init, flush, shutdown, status } from "./setup.js";

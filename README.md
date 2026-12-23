@@ -76,7 +76,24 @@ await zoroval.tool("get_weather", { arguments: { city } }, async (tool) => {
 ```
 
 `zoroval.trace("nightly-job", fn)` does the same for a run that is not a chat, such as an agent or a batch job.
+Use the three scopes to separate traffic cleanly:
+
+- `zoroval.conversation(chatId, fn)` groups multi-turn chats into one trace.
+- `zoroval.trace(name, fn)` marks non-chat runs (agents, batch jobs, background pipelines) as `not_chat`.
+- `zoroval.ignore(fn)` suppresses tracing inside `fn`, even inside an active `conversation()`, for internal helpers or fire-and-forget calls you do not want recorded. (Requires `AsyncLocalStorage`, so on Cloudflare Workers enable `nodejs_als`.)
+
 `setUser()`, `setTags()` and `setMetadata()` add details to the current turn.
+
+```ts
+await zoroval.ignore(() =>
+  openai.chat.completions.create({
+    model: "gpt-5-mini",
+    messages: [{ role: "user", content: "classify intent" }],
+  }),
+);
+```
+
+By default, bare LLM calls made outside `conversation()`, `turn()`, or `trace()` are still captured. Set `captureUngrouped: false` (or `ZOROVAL_CAPTURE_UNGROUPED=false`) to skip bare calls while still capturing anything inside `conversation()`, `turn()`, `trace()`, `step()`, `tool()`, or requests carrying a `conversation` / `previous_response_id`. Skipped calls are counted in `zoroval.status().skippedUngrouped`.
 
 ## Plain `fetch`
 
@@ -209,6 +226,7 @@ Pattern-based redaction does not detect names, street addresses, health records,
 | `hashUserId` | `ZOROVAL_HASH_USER_ID` | Hash user IDs locally with HMAC-SHA256 (`u_<16 hex>`). Off by default (`1`, `true`, `yes`, `on` enable it). |
 | `userIdSalt` | `ZOROVAL_USER_ID_SALT` | Stable salt for `hashUserId`, independent of `apiKey`. Defaults to `"zoroval:user_id:v1"`. |
 | `sampleRate` | `ZOROVAL_SAMPLE_RATE` | 0 to 1; a conversation is kept or dropped as a whole. |
+| `captureUngrouped` | `ZOROVAL_CAPTURE_UNGROUPED` | On by default. Set `false` (or `0`/`false`/`no`/`off`) to skip bare LLM calls outside `conversation()`, `turn()`, `trace()`, or a `conversation`/`previous_response_id` request. |
 | `enabled` | `ZOROVAL_ENABLED` | `false` turns Zoroval off. |
 
 `zoroval.status()` shows what has been sent.
