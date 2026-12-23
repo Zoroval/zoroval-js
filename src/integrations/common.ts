@@ -21,7 +21,7 @@
  */
 
 import {
-  PENDING, contentAllowed, contentField, recordError, registerToolCalls, scrubText, setContent, setField, startGeneration,
+  PENDING, USER_ID, contentAllowed, contentField, normalizeUserId, recordError, registerToolCalls, scrubText, setContent, setField, startGeneration,
 } from "../context.js";
 import type { GenerationHandle } from "../context.js";
 import type { Config } from "../config.js";
@@ -104,6 +104,22 @@ export function openCall(provider: string, request: CallRequest): Generation {
   const gen = new Generation(provider, request.model, request.attributes);
   for (const [key, value, build] of request.content) gen.content(key, value, build);
   return gen;
+}
+
+/** Attach the first non-empty provider fallback user id when no explicit user id is active. */
+export function attachFallbackUser(
+  attrs: Record<string, AttrValue>, hasUser: boolean, cfg: Config | undefined, ...candidates: unknown[]
+): void {
+  if (hasUser) return;
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const userId = normalizeUserId(candidate, cfg);
+    if (userId) {
+      attrs[USER_ID] = userId;
+      attrs["user.id"] = userId;
+      return;
+    }
+  }
 }
 
 /** One LLM call as a GenAI semconv CLIENT span. */

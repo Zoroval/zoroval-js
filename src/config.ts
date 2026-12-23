@@ -13,6 +13,7 @@ import type { RedactOption } from "./redact.js";
 import { readEnv, RUNTIME } from "./runtime.js";
 
 export const DEFAULT_INGEST_URL = "https://ingest.zoroval.com";
+export const DEFAULT_USER_ID_SALT = "zoroval:user_id:v1";
 export const ENV_KEY = "ZOROVAL_INGEST_KEY";
 
 const KEY_PATTERN = /^zv_ingest_([a-z2-7]{12})_([0-9A-Za-z]{20,64})$/;
@@ -53,6 +54,10 @@ export interface InitOptions {
    * first. If the function throws or returns null, that field is dropped.
    */
   redact?: RedactOption;
+  /** Hash user IDs locally with HMAC-SHA256 before sending (`u_<16 hex>`). Off by default. */
+  hashUserId?: boolean;
+  /** Stable salt for local user ID hashing. Independent of `apiKey`. Defaults to `ZOROVAL_USER_ID_SALT` or `"zoroval:user_id:v1"`. */
+  userIdSalt?: string;
   /** Head sampling from 0 to 1, kept whole per conversation. */
   sampleRate?: number;
   enabled?: boolean;
@@ -68,6 +73,8 @@ export interface Config {
   redact: ((value: unknown) => unknown) | null;
   /** null, "basic", "function" or "basic+function". */
   redactMode: string | null;
+  hashUserId: boolean;
+  userIdSalt: string;
   sampleRate: number;
   enabled: boolean;
   // Transport and queue.
@@ -104,8 +111,8 @@ const TUNING_DEFAULTS = {
 };
 
 const KNOWN_OPTIONS = new Set([
-  "apiKey", "ingestUrl", "serviceName", "environment", "release", "captureContent", "redact", "sampleRate",
-  "enabled", "extraHeaders", ...Object.keys(TUNING_DEFAULTS),
+  "apiKey", "ingestUrl", "serviceName", "environment", "release", "captureContent", "redact", "hashUserId",
+  "userIdSalt", "sampleRate", "enabled", "extraHeaders", ...Object.keys(TUNING_DEFAULTS),
 ]);
 
 function envBool(name: string, fallback: boolean): boolean {
@@ -113,6 +120,9 @@ function envBool(name: string, fallback: boolean): boolean {
   if (value === undefined || value.trim() === "") return fallback;
   return !["0", "false", "no", "off"].includes(value.trim().toLowerCase());
 }
+
+export const parseTruthy = (value: string | undefined): boolean =>
+  value !== undefined && ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
 
 function envNumber(name: string, fallback: number): number {
   const value = readEnv(name);
@@ -160,6 +170,8 @@ export function resolve(options: Record<string, unknown> = {}): { cfg: Config; u
     release: str("release", "ZOROVAL_RELEASE"),
     redact: hook.hook,
     redactMode: hook.mode,
+    hashUserId: typeof given.hashUserId === "boolean" ? given.hashUserId : parseTruthy(readEnv("ZOROVAL_HASH_USER_ID")),
+    userIdSalt: str("userIdSalt", "ZOROVAL_USER_ID_SALT") || DEFAULT_USER_ID_SALT,
     sampleRate: Math.min(1, Math.max(0, Number.isFinite(sampleRaw) ? sampleRaw : 1)),
     enabled: typeof given.enabled === "boolean" ? given.enabled : envBool("ZOROVAL_ENABLED", true),
     ...TUNING_DEFAULTS,

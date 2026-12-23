@@ -27,6 +27,7 @@ import { Deferred, deferrable, mergeCaptured, snapshot } from "./deferred.js";
 import type { FieldCapture } from "./deferred.js";
 import { applyRedact, capture as captureValue, captureInSlices, dumps, fit, toPlain } from "./json.js";
 import type { Captured } from "./json.js";
+import { DEFAULT_USER_ID_SALT } from "./config.js";
 import type { Config } from "./config.js";
 import type { Processor } from "./processor.js";
 import { RUNTIME, nowMs } from "./runtime.js";
@@ -35,7 +36,7 @@ import { sampleKey, sampleKeep } from "./processor.js";
 import { getState } from "./state.js";
 import { KIND_CLIENT, KIND_INTERNAL, Span } from "./span.js";
 import type { AttrValue } from "./span.js";
-import { addCount, guard, internalError, logOnce, sha256Hex } from "./util.js";
+import { addCount, guard, hmacSha256Hex, internalError, logOnce, sha256Hex } from "./util.js";
 
 export const MAX_CONVERSATION_ID = 256;
 export const MAX_TAGS = 64;
@@ -159,6 +160,30 @@ export function normalizeConversationId(value: unknown): string | null {
   return text;
 }
 
+const HASHED_USER_ID = /^u_[0-9a-f]{16}$/;
+
+/** Trim and optionally HMAC-SHA256 hash a user id locally (idempotent for `u_<16 hex>`). */
+export function normalizeUserId(raw: Id | null | undefined, cfg = getState()?.cfg): string | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  const value = String(raw).trim();
+  if (!value) return undefined;
+  if (!cfg?.hashUserId) return value;
+  if (HASHED_USER_ID.test(value)) return value;
+  return "u_" + hmacSha256Hex(cfg.userIdSalt || DEFAULT_USER_ID_SALT, value).slice(0, 16);
+}
+
+/** True when the active conversation, root span, or current span already has an explicit user id. */
+export function hasActiveUser(): boolean {
+  const store = currentStore();
+  return Boolean(
+    store.conversation?.userId ||
+    store.root?.span?.attributes[USER_ID] ||
+    store.root?.span?.attributes["user.id"] ||
+    store.span?.attributes[USER_ID] ||
+    store.span?.attributes["user.id"],
+  );
+}
+
 export function cleanTags(tags: Iterable<unknown> | null | undefined): string[] {
   const out: string[] = [];
   for (const tag of tags ?? []) {
@@ -252,10 +277,10 @@ function conversationAttributes(store: Store): Record<string, AttrValue> {
 function rootAttributes(userId: Id | undefined, tags: string[] | undefined, store: Store): Record<string, AttrValue> {
   const attrs: Record<string, AttrValue> = {};
   const scope = store.conversation;
-  const user = userId ?? scope?.userId;
-  if (user !== undefined && user !== null && user !== "") {
-    attrs[USER_ID] = String(user);
-    attrs["user.id"] = String(user);
+  const user = normalizeUserId(userId) ?? scope?.userId;
+  if (user) {
+    attrs[USER_ID] = user;
+    attrs["user.id"] = user;
   }
   const all = cleanTags([...(scope?.tags ?? []), ...(tags ?? [])]);
   if (all.length) attrs[TAGS] = all;
@@ -467,9 +492,11 @@ export class Observation {
 
   setUser(userId: Id | null | undefined): void {
     guard("setUser", () => {
-      if (userId === null || userId === undefined || !this.span) return;
-      this.span.setAttribute(USER_ID, String(userId));
-      this.span.setAttribute("user.id", String(userId));
+      if (!this.span) return;
+      const normalized = normalizeUserId(userId);
+      if (!normalized) return;
+      this.span.setAttribute(USER_ID, normalized);
+      this.span.setAttribute("user.id", normalized);
     }, undefined);
   }
 
@@ -750,7 +777,7 @@ export function conversation<T>(id: unknown, a: ConversationOptions | (() => T),
     } else {
       const scope: ConversationScope = {
         id: normalized,
-        userId: options.userId === undefined || options.userId === null ? null : String(options.userId),
+        userId: normalizeUserId(options.userId) ?? null,
         tags: cleanTags(options.tags),
         metadata: { ...(options.metadata ?? {}) },
       };
@@ -821,7 +848,13 @@ export function setUser(userId: Id | null | undefined): void {
   guard("setUser", () => {
     const t = target();
     if (t instanceof Observation) t.setUser(userId);
-    else if (t) t.userId = userId === null || userId === undefined ? null : String(userId);
+    else if (t) {
+      if (userId === null || userId === undefined) t.userId = null;
+      else {
+        const normalized = normalizeUserId(userId);
+        if (normalized !== undefined) t.userId = normalized;
+      }
+    }
   }, undefined);
 }
 

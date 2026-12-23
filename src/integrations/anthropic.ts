@@ -15,11 +15,12 @@
  * - A `tool_result` given as a list of blocks is one string: the text blocks joined with a newline.
  */
 
+import { hasActiveUser } from "../context.js";
 import { toPlain } from "../json.js";
 import { tracingOff } from "../state.js";
 import type { AttrValue } from "../span.js";
 import { internalError } from "../util.js";
-import { get, given, hostOf, mediaPart, openCall, textPart, stripInlineMedia, wrapMethod } from "./common.js";
+import { attachFallbackUser, get, given, hostOf, mediaPart, openCall, textPart, stripInlineMedia, wrapMethod } from "./common.js";
 import type { CallMapper, Generation, Json, StreamState } from "./common.js";
 
 const REQUEST_PARAMS: Record<string, string> = {
@@ -102,6 +103,7 @@ function start(endpoint: Endpoint, body: Json): Generation {
   }
   const stop = get(body, "stop_sequences");
   if (Array.isArray(stop) && stop.length) attrs["gen_ai.request.stop_sequences"] = stop.map(String);
+  attachFallbackUser(attrs, hasActiveUser(), undefined, get(get(body, "metadata"), "user_id"));
   return openCall(endpoint.provider, {
     model: get(body, "model"),
     attributes: attrs,

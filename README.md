@@ -192,7 +192,9 @@ Pattern-based redaction does not detect names, street addresses, health records,
 
 **Custom redaction:** Pass `zoroval.init({ redact: fn })` to scrub prompts, outputs, and tool calls with your own function, or `zoroval.init({ redact: ["basic", fn] })` to run built-in redaction first. If `fn` throws or returns `null`, that field is dropped rather than sent raw.
 
-- Built-in redaction also applies to metadata and error messages. User IDs, conversation IDs, tags, and span names are sent as provided.
+- Built-in redaction also applies to metadata and error messages. Conversation IDs, tags, and span names are sent as provided.
+- User IDs are sent as provided (trimmed) by default. Set `hashUserId: true` (or `ZOROVAL_HASH_USER_ID=true`) to hash user IDs locally with HMAC-SHA256 as `u_<16 hex>` before they leave your app, using a stable salt from `userIdSalt` / `ZOROVAL_USER_ID_SALT` (defaults to `"zoroval:user_id:v1"`, independent of your ingest key). Already-hashed `u_<16 hex>` values pass through unchanged.
+- When no explicit `userId` is set on the active conversation or turn, OpenAI `user` or `safety_identifier` and Anthropic `metadata.user_id` are used as fallbacks (and hashed when `hashUserId` is enabled). An explicit `userId` always wins.
 - Redaction runs in-process (zero overhead when disabled). See [Performance and reliability](#performance-and-reliability).
 
 ## Options
@@ -204,6 +206,8 @@ Pattern-based redaction does not detect names, street addresses, health records,
 | `environment` | `ZOROVAL_ENVIRONMENT` | For example `production`. |
 | `release` | `ZOROVAL_RELEASE` | Your app version. |
 | `redact` | | `"basic"`, your function, or `["basic", fn]`. Off by default. |
+| `hashUserId` | `ZOROVAL_HASH_USER_ID` | Hash user IDs locally with HMAC-SHA256 (`u_<16 hex>`). Off by default (`1`, `true`, `yes`, `on` enable it). |
+| `userIdSalt` | `ZOROVAL_USER_ID_SALT` | Stable salt for `hashUserId`, independent of `apiKey`. Defaults to `"zoroval:user_id:v1"`. |
 | `sampleRate` | `ZOROVAL_SAMPLE_RATE` | 0 to 1; a conversation is kept or dropped as a whole. |
 | `enabled` | `ZOROVAL_ENABLED` | `false` turns Zoroval off. |
 
