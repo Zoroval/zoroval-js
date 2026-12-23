@@ -34,13 +34,13 @@ test("the CLI bundle imports only Node built-ins, with the node: prefix, and no 
   assert.deepEqual(Object.keys(pkg.dependencies ?? {}), []);
 });
 
-test("the runtime bundle stays under the 27 KB gzip budget for every entry (about 3 KB of it is the redaction rules, about 1 KB wrapAnthropic, under 1 KB moving work out of the call)", () => {
+test("the runtime bundle stays under the 28 KB gzip budget for every entry (about 3 KB of it is the redaction rules, about 1 KB wrapAnthropic, under 1 KB moving work out of the call, under 1 KB userId hashing and fallback)", () => {
   const chunks = readdirSync(new URL("../dist/", import.meta.url)).filter((f) => f.startsWith("chunk-") && f.endsWith(".js"));
   const gz = (name) => gzipSync(readFileSync(new URL(`../dist/${name}`, import.meta.url)), { level: 9 }).length;
   for (const entry of ["index", "node", "edge", "workerd"]) {
     const esm = gz(`${entry}.js`) + chunks.reduce((sum, c) => sum + gz(c), 0);
-    assert.ok(esm < 27 * 1024, `${entry} esm is ${esm} bytes`);
-    assert.ok(gz(`${entry}.cjs`) < 27 * 1024, `${entry} cjs`);
+    assert.ok(esm < 28 * 1024, `${entry} esm is ${esm} bytes`);
+    assert.ok(gz(`${entry}.cjs`) < 28 * 1024, `${entry} cjs`);
   }
 });
 

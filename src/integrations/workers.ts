@@ -11,6 +11,7 @@
  * unchanged.
  */
 
+import { parseTruthy } from "../config.js";
 import type { InitOptions } from "../config.js";
 import { inRequestScope } from "../context.js";
 import type { RequestScope } from "../context.js";
@@ -31,12 +32,15 @@ function flag(value: string | undefined): boolean | undefined {
 function optionsFrom(env: unknown, explicit: InitOptions): InitOptions {
   const bindings = env !== null && typeof env === "object" ? (env as Record<string, unknown>) : {};
   const rate = Number(text(bindings, "ZOROVAL_SAMPLE_RATE"));
+  const hashUserIdRaw = text(bindings, "ZOROVAL_HASH_USER_ID");
   const fromEnv: InitOptions & { captureContent?: boolean } = {
     apiKey: text(bindings, "ZOROVAL_INGEST_KEY"),
     ingestUrl: text(bindings, "ZOROVAL_INGEST_URL"),
     serviceName: text(bindings, "ZOROVAL_SERVICE_NAME"),
     environment: text(bindings, "ZOROVAL_ENVIRONMENT"),
     release: text(bindings, "ZOROVAL_RELEASE"),
+    hashUserId: hashUserIdRaw === undefined ? undefined : parseTruthy(hashUserIdRaw),
+    userIdSalt: text(bindings, "ZOROVAL_USER_ID_SALT"),
     // Removed in 0.2.0; still read so a binding that turned content off keeps tracing off.
     ...(flag(text(bindings, "ZOROVAL_CAPTURE_CONTENT")) === false ? { captureContent: false } : {}),
     sampleRate: text(bindings, "ZOROVAL_SAMPLE_RATE") !== undefined && Number.isFinite(rate) ? rate : undefined,

@@ -19,13 +19,14 @@
  * - `server.port` only when the base URL names one (the same as Python's `base_url.port`).
  */
 
-import { currentConversationId, noteResponseChain } from "../context.js";
+import type { Config } from "../config.js";
+import { currentConversationId, hasActiveUser, noteResponseChain } from "../context.js";
 import { deferrable, withoutMedia } from "../deferred.js";
 import { toPlain } from "../json.js";
 import { getState, tracingOff } from "../state.js";
 import type { AttrValue } from "../span.js";
 import { internalError } from "../util.js";
-import { Generation, get, given, hostOf, mediaPart, openCall, stripInlineMedia, textPart, wrapMethod } from "./common.js";
+import { Generation, attachFallbackUser, get, given, hostOf, mediaPart, openCall, stripInlineMedia, textPart, wrapMethod } from "./common.js";
 import type { CallMapper, CallRequest, Json, StreamState } from "./common.js";
 
 const REQUEST_PARAMS: Record<string, string> = {
@@ -410,11 +411,13 @@ function responsesStream(gen: Generation): StreamState {
 /** Open the span for one request body. Returns the generation (check `.active`). */
 export function startCall(endpoint: Endpoint, body: Json): Generation {
   if (endpoint.api === "responses" && get(body, "previous_response_id")) noteResponseChain();
-  return openCall(endpoint.provider, readRequest(endpoint, body, currentConversationId() !== null));
+  return openCall(endpoint.provider, readRequest(endpoint, body, currentConversationId() !== null, hasActiveUser()));
 }
 
-function readRequest(endpoint: Endpoint, body: Json, inConversation: boolean): CallRequest {
-  return endpoint.api === "chat" ? chatRequest(endpoint, body) : responsesRequest(endpoint, body, inConversation);
+function readRequest(endpoint: Endpoint, body: Json, inConversation: boolean, hasUser: boolean, cfg?: Config): CallRequest {
+  const req = endpoint.api === "chat" ? chatRequest(endpoint, body) : responsesRequest(endpoint, body, inConversation);
+  attachFallbackUser(req.attributes, hasUser, cfg, get(body, "user"), get(body, "safety_identifier"));
+  return req;
 }
 
 /** Open the span for a request body in JSON text. Null, or a span that is never sent, when it holds no JSON object. */
@@ -436,10 +439,11 @@ export function startCallFromText(endpoint: Endpoint, text: string): Generation 
   }
   text = withoutMedia(text);
   const inConversation = currentConversationId() !== null;
+  const hasUser = hasActiveUser();
   const gen = new Generation(endpoint.provider, null, {});
   gen.describeLater(text.length, () => {
     const body = parse();
-    return body && readRequest(endpoint, body, inConversation);
+    return body && readRequest(endpoint, body, inConversation, hasUser, cfg);
   });
   return gen;
 }

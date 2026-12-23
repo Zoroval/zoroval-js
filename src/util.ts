@@ -133,9 +133,8 @@ const K = new Uint32Array([
   0xc67178f2,
 ]);
 
-/** SHA-256 of the UTF-8 bytes of `text`, as 32 bytes. */
-export function sha256(text: string): Uint8Array {
-  const data = new TextEncoder().encode(text);
+/** SHA-256 of raw bytes, as 32 bytes. */
+function sha256Bytes(data: Uint8Array): Uint8Array {
   const padded = new Uint8Array((((data.length + 9 + 63) >> 6) << 6));
   padded.set(data);
   padded[data.length] = 0x80;
@@ -182,8 +181,28 @@ export function sha256(text: string): Uint8Array {
   return out;
 }
 
+/** SHA-256 of the UTF-8 bytes of `text`, as 32 bytes. */
+export function sha256(text: string): Uint8Array {
+  return sha256Bytes(new TextEncoder().encode(text));
+}
+
 export function sha256Hex(text: string): string {
   return toHex(sha256(text));
+}
+
+/** Synchronous pure-JS HMAC-SHA256 over UTF-8 strings, returned as lowercase hex. */
+export function hmacSha256Hex(key: string, message: string): string {
+  const enc = new TextEncoder();
+  let kb: Uint8Array = enc.encode(key);
+  if (kb.length > 64) kb = sha256Bytes(kb);
+  const block = (byte: number, rest: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(64 + rest.length);
+    out.fill(byte, 0, 64);
+    for (let i = 0; i < kb.length; i++) out[i] = out[i]! ^ kb[i]!;
+    out.set(rest, 64);
+    return sha256Bytes(out);
+  };
+  return toHex(block(0x5c, block(0x36, enc.encode(message))));
 }
 
 /** Sleep `ms`; resolves true when `signal` aborted first. */

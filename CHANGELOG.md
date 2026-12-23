@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0
+
+- Opt-in local HMAC-SHA256 `userId` hashing (off by default): enable with `hashUserId: true` or `ZOROVAL_HASH_USER_ID=1`, with optional `userIdSalt` / `ZOROVAL_USER_ID_SALT` (defaults to `"zoroval:user_id:v1"`). Uses synchronous pure-JS HMAC-SHA256 across Node, Edge, and Cloudflare Workers, producing stable `u_<16hex>` pseudonyms shared across Zoroval SDKs.
+- Automatic provider fallback capture for OpenAI (`user` / `safety_identifier`) and Anthropic (`metadata.user_id`) when no explicit `userId` is set in context.
+
 ## 0.3.0
 
 - Model calls no longer wait for tracing work. `wrapOpenAI`, `wrapAnthropic` and `wrapFetch` copy the messages during the call; building, redacting and serializing them runs when the span is sent. Before the request leaves, the SDK now typically adds less than 1 ms, also for a 1 MB prompt with redaction on (it was about 20 ms).
