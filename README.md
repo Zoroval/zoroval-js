@@ -95,6 +95,15 @@ await zoroval.ignore(() =>
 
 By default, bare LLM calls made outside `conversation()`, `turn()`, or `trace()` are still captured. Set `captureUngrouped: false` (or `ZOROVAL_CAPTURE_UNGROUPED=false`) to skip bare calls while still capturing anything inside `conversation()`, `turn()`, `trace()`, `step()`, `tool()`, or requests carrying a `conversation` / `previous_response_id`. Skipped calls are counted in `zoroval.status().skippedUngrouped`.
 
+### Automated runs
+
+Pass `kind: "automated"` (also accepts `"scheduled"` or `"test"`, case-insensitive) on `conversation()`, `turn()`, or `trace()` to emit `zoroval.run.kind = "automated"` on spans inside the scope without setting `zoroval.test`:
+
+```ts
+await zoroval.conversation(runId, { kind: "automated" }, () =>
+  zoroval.turn({ input: text }, async (turn) => { /* ... */ }));
+```
+
 ## Plain `fetch`
 
 If you call OpenAI with `fetch` instead of the `openai` package, use `wrapFetch()`. Calls to the OpenAI API are traced;

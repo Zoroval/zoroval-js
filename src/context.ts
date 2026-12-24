@@ -53,6 +53,9 @@ export const INPUT = "zoroval.input";
 export const OUTPUT = "zoroval.output";
 export const GROUPING = "zoroval.grouping";
 export const TEST = "zoroval.test";
+export const RUN_KIND = "zoroval.run.kind";
+
+const AUTOMATED_RUN_KINDS = new Set(["automated", "scheduled", "test"]);
 
 // Conversation ids other tools put on a parent span (design 6.5 "inherited").
 const INHERITED_CONVERSATION_KEYS = [
@@ -66,6 +69,8 @@ export interface ConversationOptions {
   userId?: Id;
   tags?: string[];
   metadata?: Record<string, unknown>;
+  /** Mark automated traffic: "automated", "scheduled", or "test" (emits zoroval.run.kind = "automated"). */
+  kind?: "automated" | "scheduled" | "test" | string;
 }
 
 export interface TurnOptions {
@@ -74,6 +79,8 @@ export interface TurnOptions {
   userId?: Id;
   tags?: string[];
   metadata?: Record<string, unknown>;
+  /** Mark automated traffic: "automated", "scheduled", or "test" (emits zoroval.run.kind = "automated"). */
+  kind?: "automated" | "scheduled" | "test" | string;
 }
 
 export interface StepOptions {
@@ -105,9 +112,10 @@ interface Store {
   span: Span | null;
   test: boolean;
   ignore: boolean;
+  runKind: "automated" | null;
 }
 
-const EMPTY: Store = { conversation: null, root: null, span: null, test: false, ignore: false };
+const EMPTY: Store = { conversation: null, root: null, span: null, test: false, ignore: false, runKind: null };
 
 let als: AlsLike<Store> | null | undefined;
 
@@ -183,6 +191,22 @@ export function hasActiveUser(): boolean {
     store.span?.attributes[USER_ID] ||
     store.span?.attributes["user.id"],
   );
+}
+
+export function normalizeRunKind(raw: unknown): "automated" | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    logOnce("unknown-run-kind", 'zoroval: unknown run kind ignored; expected "automated", "scheduled", or "test".');
+    return null;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return null;
+  if (AUTOMATED_RUN_KINDS.has(normalized)) return "automated";
+  logOnce(
+    "unknown-run-kind",
+    `zoroval: unknown run kind "${normalized.slice(0, 64)}" ignored; expected "automated", "scheduled", or "test".`,
+  );
+  return null;
 }
 
 export function cleanTags(tags: Iterable<unknown> | null | undefined): string[] {
@@ -546,6 +570,7 @@ interface SpanSpec {
   arguments?: unknown;
   captureInput?: boolean;
   obsType?: string;
+  runKind?: unknown;
 }
 
 interface Started {
@@ -584,6 +609,8 @@ function startSpan(spec: SpanSpec): Started | null {
   const isRoot = kind === "turn" || kind === "trace";
   const attrs: Record<string, AttrValue> = { [OBS_TYPE]: spec.obsType ?? kind };
   Object.assign(attrs, conversationAttributes(store));
+  const runKind = (isRoot ? normalizeRunKind(spec.runKind) : null) ?? store.runKind;
+  if (runKind) attrs[RUN_KIND] = runKind;
   if (isRoot) Object.assign(attrs, rootAttributes(spec.userId, spec.tags, store));
   if (kind === "tool") {
     attrs["gen_ai.operation.name"] = "execute_tool";
@@ -606,7 +633,7 @@ function startSpan(spec: SpanSpec): Started | null {
     setContent(obs, INPUT, spec.input);
   }
   const release = isRoot ? holdOpen(state.processor, OPEN_ROOT_MS) : undefined;
-  return { obs, span, release, store: { conversation: scope, root: isRoot ? obs : store.root, span, test: store.test, ignore: false } };
+  return { obs, span, release, store: { conversation: scope, root: isRoot ? obs : store.root, span, test: store.test, ignore: false, runKind } };
 }
 
 function finishSpan(started: Started, error: unknown, failed: boolean): void {
@@ -732,6 +759,7 @@ export function startGeneration(
   const parent = store.span;
   if (parent && !parent.ended && parent.attributes[OBS_TYPE] === "generation") return null;
   const attrs: Record<string, AttrValue> = { ...base, [OBS_TYPE]: "generation", ...conversationAttributes(store) };
+  if (store.runKind) attrs[RUN_KIND] = store.runKind;
   if (!parent) Object.assign(attrs, rootAttributes(undefined, undefined, store));
   Object.assign(attrs, request);
   const hasScope = Boolean(
@@ -795,13 +823,15 @@ export function conversation<T>(id: unknown, a: ConversationOptions | (() => T),
     } else if (!scoped) {
       noAlsNotice();
     } else {
+      const current = currentStore();
       const scope: ConversationScope = {
         id: normalized,
         userId: normalizeUserId(options.userId) ?? null,
         tags: cleanTags(options.tags),
         metadata: { ...(options.metadata ?? {}) },
       };
-      store = { ...currentStore(), conversation: scope };
+      const runKind = normalizeRunKind(options.kind) ?? current.runKind;
+      store = { ...current, conversation: scope, runKind };
     }
   } catch (error) {
     internalError("conversation", error);
@@ -821,7 +851,8 @@ export function turn<T>(fn: (turn: Observation) => T): T;
 export function turn<T>(options: TurnOptions, fn: (turn: Observation) => T): T;
 export function turn<T>(a: TurnOptions | ((turn: Observation) => T), b?: (turn: Observation) => T): T {
   const { options, fn } = splitArgs<TurnOptions, T>(a, b);
-  return runSpan({ kind: "turn", ...options }, fn);
+  const { kind: runKind, ...rest } = options;
+  return runSpan({ kind: "turn", ...rest, runKind }, fn);
 }
 
 /** The root span of one run (agent or batch job). Inside conversation() it acts as a turn. */
@@ -829,7 +860,8 @@ export function trace<T>(fn: (trace: Observation) => T): T;
 export function trace<T>(nameOrOptions: string | TurnOptions, fn: (trace: Observation) => T): T;
 export function trace<T>(a: string | TurnOptions | ((trace: Observation) => T), b?: (trace: Observation) => T): T {
   const { options, fn } = splitArgs<TurnOptions, T>(a, b);
-  return runSpan({ kind: "trace", ...options }, fn);
+  const { kind: runKind, ...rest } = options;
+  return runSpan({ kind: "trace", ...rest, runKind }, fn);
 }
 
 /** A custom step. */
