@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+- Add `ignore()` context helper to suppress tracing for internal background LLM calls (title generators, routers, topic or memory workers).
+- Add opt-in `captureUngrouped` option (default `true` for compatibility; `false` drops ungrouped calls).
+- Add `doctor` output and test trace attributes for clearer onboarding checks.
+- Add automated run kind support (`zoroval.run.kind` via `automatedRun()` / `runKind`) for scheduled jobs, canaries, and batch runs.
+
 ## 0.4.0
 
 - Opt-in local HMAC-SHA256 `userId` hashing (off by default): enable with `hashUserId: true` or `ZOROVAL_HASH_USER_ID=1`, with optional `userIdSalt` / `ZOROVAL_USER_ID_SALT` (defaults to `"zoroval:user_id:v1"`). Uses synchronous pure-JS HMAC-SHA256 across Node, Edge, and Cloudflare Workers, producing stable `u_<16hex>` pseudonyms shared across Zoroval SDKs.
