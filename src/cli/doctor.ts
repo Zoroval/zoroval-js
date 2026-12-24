@@ -104,11 +104,13 @@ export function testSpans(): { spans: Span[]; conversation: string } {
       "zoroval.test": true, // a boolean: it ticks "Test trace" and never counts as production
       "zoroval.grouping": "explicit",
       "zoroval.input": JSON.stringify(`zoroval doctor test turn ${index + 1}`),
+      "zoroval.output": JSON.stringify("Your Zoroval TypeScript setup is connected. This test trace clears once live conversations arrive."),
     } satisfies Record<string, AttrValue>);
     const step = new Span("zoroval doctor step", KIND_INTERNAL, turn, {
       "zoroval.observation.type": "step",
       "zoroval.conversation.id": conversation,
       "gen_ai.conversation.id": conversation,
+      "zoroval.test": true,
     });
     step.end();
     turn.end();

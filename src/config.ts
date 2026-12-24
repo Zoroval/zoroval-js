@@ -60,6 +60,8 @@ export interface InitOptions {
   userIdSalt?: string;
   /** Head sampling from 0 to 1, kept whole per conversation. */
   sampleRate?: number;
+  /** Capture bare LLM calls outside conversation(), turn(), or trace(). On by default; set false to skip them. */
+  captureUngrouped?: boolean;
   enabled?: boolean;
 }
 
@@ -76,6 +78,7 @@ export interface Config {
   hashUserId: boolean;
   userIdSalt: string;
   sampleRate: number;
+  captureUngrouped: boolean;
   enabled: boolean;
   // Transport and queue.
   maxQueueBytes: number;
@@ -112,7 +115,7 @@ const TUNING_DEFAULTS = {
 
 const KNOWN_OPTIONS = new Set([
   "apiKey", "ingestUrl", "serviceName", "environment", "release", "captureContent", "redact", "hashUserId",
-  "userIdSalt", "sampleRate", "enabled", "extraHeaders", ...Object.keys(TUNING_DEFAULTS),
+  "userIdSalt", "sampleRate", "captureUngrouped", "enabled", "extraHeaders", ...Object.keys(TUNING_DEFAULTS),
 ]);
 
 function envBool(name: string, fallback: boolean): boolean {
@@ -173,6 +176,7 @@ export function resolve(options: Record<string, unknown> = {}): { cfg: Config; u
     hashUserId: typeof given.hashUserId === "boolean" ? given.hashUserId : parseTruthy(readEnv("ZOROVAL_HASH_USER_ID")),
     userIdSalt: str("userIdSalt", "ZOROVAL_USER_ID_SALT") || DEFAULT_USER_ID_SALT,
     sampleRate: Math.min(1, Math.max(0, Number.isFinite(sampleRaw) ? sampleRaw : 1)),
+    captureUngrouped: typeof given.captureUngrouped === "boolean" ? given.captureUngrouped : envBool("ZOROVAL_CAPTURE_UNGROUPED", true),
     enabled: typeof given.enabled === "boolean" ? given.enabled : envBool("ZOROVAL_ENABLED", true),
     ...TUNING_DEFAULTS,
     extraHeaders: {},

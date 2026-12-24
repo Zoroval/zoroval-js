@@ -44,6 +44,7 @@ function optionsFrom(env: unknown, explicit: InitOptions): InitOptions {
     // Removed in 0.2.0; still read so a binding that turned content off keeps tracing off.
     ...(flag(text(bindings, "ZOROVAL_CAPTURE_CONTENT")) === false ? { captureContent: false } : {}),
     sampleRate: text(bindings, "ZOROVAL_SAMPLE_RATE") !== undefined && Number.isFinite(rate) ? rate : undefined,
+    captureUngrouped: flag(text(bindings, "ZOROVAL_CAPTURE_UNGROUPED")),
     enabled: flag(text(bindings, "ZOROVAL_ENABLED")),
   };
   const out: Record<string, unknown> = {};

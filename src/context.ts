@@ -104,9 +104,10 @@ interface Store {
   root: Observation | null;
   span: Span | null;
   test: boolean;
+  ignore: boolean;
 }
 
-const EMPTY: Store = { conversation: null, root: null, span: null, test: false };
+const EMPTY: Store = { conversation: null, root: null, span: null, test: false, ignore: false };
 
 let als: AlsLike<Store> | null | undefined;
 
@@ -442,8 +443,9 @@ export function registerToolCalls(
 
 /** The current root saw a `previous_response_id`: the turn is grouped by the response chain. */
 export function noteResponseChain(): void {
-  const root = currentStore().root;
-  if (root) root.responseChain = true;
+  const store = currentStore();
+  if (store.ignore) return;
+  if (store.root) store.root.responseChain = true;
 }
 
 // ---------------------------------------------------------------------------- Observation
@@ -575,6 +577,7 @@ function startSpan(spec: SpanSpec): Started | null {
   const state = getState();
   if (!state) return null;
   const store = currentStore();
+  if (store.ignore) return null;
   const scope = store.conversation;
   const kind = spec.kind === "trace" && scope ? "turn" : spec.kind;
   let name = spec.name || kind;
@@ -603,7 +606,7 @@ function startSpan(spec: SpanSpec): Started | null {
     setContent(obs, INPUT, spec.input);
   }
   const release = isRoot ? holdOpen(state.processor, OPEN_ROOT_MS) : undefined;
-  return { obs, span, release, store: { conversation: scope, root: isRoot ? obs : store.root, span, test: store.test } };
+  return { obs, span, release, store: { conversation: scope, root: isRoot ? obs : store.root, span, test: store.test, ignore: false } };
 }
 
 function finishSpan(started: Started, error: unknown, failed: boolean): void {
@@ -725,11 +728,28 @@ export function startGeneration(
   const state = getState();
   if (!state) return null;
   const store = currentStore();
+  if (store.ignore) return null;
   const parent = store.span;
   if (parent && !parent.ended && parent.attributes[OBS_TYPE] === "generation") return null;
   const attrs: Record<string, AttrValue> = { ...base, [OBS_TYPE]: "generation", ...conversationAttributes(store) };
   if (!parent) Object.assign(attrs, rootAttributes(undefined, undefined, store));
   Object.assign(attrs, request);
+  const hasScope = Boolean(
+    store.conversation ||
+    parent ||
+    attrs[CONVERSATION_ID] ||
+    attrs[GEN_AI_CONVERSATION_ID] ||
+    attrs["gen_ai.openai.previous_response_id"],
+  );
+  if (!state.cfg.captureUngrouped && !hasScope) {
+    addCount("skippedUngrouped");
+    logOnce(
+      "skipped-ungrouped",
+      "zoroval: skipped an LLM call outside conversation(), turn(), or trace() because captureUngrouped is false. " +
+        "Wrap chat calls in zoroval.conversation(chatId, ...), background runs in zoroval.trace(name, ...), or use zoroval.ignore(fn) to silence explicitly.",
+    );
+    return null;
+  }
   const span = new Span(name, KIND_CLIENT, parent, attrs);
   const obs = new Observation(span, "generation", false, store.conversation?.id ?? null);
   const processor = state.processor;
@@ -836,11 +856,32 @@ export function tool<T>(name: string, a: ToolOptions | ((tool: Observation) => T
   return runSpan({ kind: "tool", name, ...options }, fn);
 }
 
+/**
+ * Suppress tracing for every SDK call inside `fn`, including calls inside an active conversation().
+ *
+ *     await zoroval.ignore(() => openai.chat.completions.create({ ... }));
+ *
+ * Returns what `fn` returns, and errors pass through unchanged. Without AsyncLocalStorage
+ * (for example a Cloudflare Worker missing `nodejs_als`), `fn()` runs unchanged and tracing is not suppressed.
+ */
+export function ignore<T>(fn: () => T): T {
+  const scoped = getAls();
+  if (!scoped) {
+    logOnce(
+      "ignore-no-als",
+      "zoroval: ignore() needs AsyncLocalStorage; tracing is not suppressed in this runtime. " +
+        "On Cloudflare Workers add the `nodejs_als` compatibility flag.",
+    );
+    return fn();
+  }
+  return scoped.run({ ...currentStore(), ignore: true }, fn);
+}
+
 type Target = Observation | ConversationScope | null;
 
 function target(): Target {
   const store = currentStore();
-  return store.root ?? store.conversation;
+  return store.ignore ? null : (store.root ?? store.conversation);
 }
 
 /** Set the user id on the current turn or trace, or on the current conversation. */
@@ -877,7 +918,8 @@ export function setMetadata(metadata: Record<string, unknown>): void {
 
 /** The innermost turn or trace handle, or a no-op handle. */
 export function currentObservation(): Observation {
-  return currentStore().root ?? NOOP();
+  const store = currentStore();
+  return store.ignore ? NOOP() : (store.root ?? NOOP());
 }
 
 /** Marks root spans with zoroval.test=true (a real boolean). Used by `zoroval doctor` only. */
